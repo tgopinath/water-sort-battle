@@ -126,6 +126,7 @@ function current() { return (location.hash.slice(1) || '/play').split('/').filte
 function render() {
   if (!S.token || !S.user) return onboarding();
   const [r, ...rest] = current();
+  net.setFast(['match', 'room', 'mm', 'tour', 'join'].includes(r) || !!S.room || !!S.tour || !!S.mm);
   if (S.game?.online && !S.game.ended && r !== 'match') { // Android back during a live match -> confirm instead of silently leaving
     history.pushState(null, '', '#/match'); actions.forfeit(); return;
   }
@@ -891,7 +892,7 @@ net.on('status', ({ status }) => {
   const el = document.getElementById('conn');
   if (el) { el.className = 'conn ' + status; el.lastChild.textContent = status === 'online' ? 'Online' : status === 'connecting' ? 'Connecting' : 'Offline'; }
 });
-net.on('welcome', (m) => { S.user = m.user; });
+net.on('welcome', (m) => { if (m.user) S.user = m.user; });
 net.on('closed', ({ code }) => { if (code === 4001) toast('Signed in on another tab or device.', { err: true }); if (code === 4401) signOut(); });
 net.on('banned', (m) => { overlay(`<div class="sheet center stack"><h2>Account suspended</h2><div class="muted">${esc(m.reason || '')}</div></div>`, { dismiss: false }); });
 net.on('session.replaced', () => {});

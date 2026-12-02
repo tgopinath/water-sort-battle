@@ -2,45 +2,45 @@
 
 Two players get the same water-sort puzzle. Each solves their own copy. The server checks every move, and the first player to sort every bottle wins.
 
+Live: https://water-sort-battle.vercel.app · admin: `/admin`
+
 ```bash
 npm install
-npm start            # http://localhost:8787   ·   admin: http://localhost:8787/admin
-npm test             # puzzle engine + real two-client multiplayer tests
+npm start            # http://localhost:8787 — embedded Postgres (PGlite) in data/pglite, no setup
+npm test             # puzzle engine + real multi-client tests against the API
 ```
 
-Node 22.5+ (uses the built-in `node:sqlite`). The only dependency is `ws`.
+To run locally against the real Neon database instead: `vercel env pull .env.local`, then `node --env-file=.env.local server/index.js`.
 
-## What's in it
+## How it runs on Vercel
+Vercel functions are stateless and can't hold WebSockets, so the real-time layer works like this:
 
-| Area | Where | Notes |
-|---|---|---|
-| Puzzle engine | `shared/engine.js` | Pouring rules, seeded generator, solver, replay check. The same file runs on the server, in the browser and in the bots |
-| Authoritative server | `server/hub.js` | Rooms, matchmaking, matches, bots, Best of Three, 4-player tournaments, reconnect grace period, anti-cheat flags |
-| REST API + static files | `server/index.js` | Guest and Google sign-in, profiles, friends, block/report, leaderboards, solo sessions, admin API |
-| Database | `server/db.js` → `data/wsb.sqlite` | Versioned migrations, indexes, constraints |
-| Rating | `server/players.js` | Elo scaled by difficulty, disconnect penalty, no rating for farming the same pair (>5 games a day) |
-| Client | `public/js/app.js` | Mobile-first PWA: app bar, bottom tabs, Android back handling, works offline for Practice |
-| Bottles and pouring | `public/js/board.js` | Canvas. Liquid level is volume-correct when a bottle tilts; stream, waves, bubbles, splashes, corks on finished bottles |
-| Sound | `public/js/sound.js` | Synthesized Web Audio, tied to each moment of the pour. Optional recorded files go in `public/sounds/` (see README there) |
-| Admin | `public/admin.html` | KPIs, live matches, queue, rooms, reports, suspicious activity, ban/unban, settings |
+- **One function** (`api/index.js` → `server/api.js`) serves every `/api/*` route.
+- **Live state** (rooms, queue, matches, tournaments, presence, timers) is one JSON row in Neon Postgres. Each real-time request locks it with `pg_advisory_xact_lock`, so actions are processed one at a time in arrival order. The first valid finisher wins, deterministically.
+- **Clients poll** `POST /api/rt` with their queued actions and receive new events in the same round trip: about every 350 ms during live play, every 2.5 s when idle. Moves still appear instantly on your own board; the server confirms them or corrects your board.
+- **Bots, countdowns, the reconnect grace period, room expiry, series and tournament timers** all advance on each request (`tick()`); nothing runs in the background.
+- **Presence:** a player who stops polling for 9 s counts as disconnected, and the 30 s reconnect grace period starts.
 
-### How a match stays fair
-- The server picks the seed and generates the puzzle; both players get exactly the same `initial` board.
-- Clients send moves (`from`, `to`, `seq`), never results. The server applies each move to its own copy of the board, ignores repeated `seq` numbers, rejects illegal moves and sends back its board.
-- The server detects completion. Events are handled one at a time in arrival order, so the first valid finisher wins and `finish()` can only run once.
-- The opponent sees only progress (completed bottles, %, moves), never the board.
-- Daily, Practice and Endless submit the full move list, and the server replays it before accepting a time.
+| Area | Where |
+|---|---|
+| Puzzle engine (rules, seeded generator, solver, replay check) | `shared/engine.js`, shared by server, browser and bots |
+| Real-time hub | `server/hub.js` |
+| REST + polling API | `server/api.js` |
+| Postgres layer + migrations (Neon or PGlite) | `server/db.js` |
+| Players, stats, Elo | `server/players.js` |
+| Client app (PWA, mobile-first) | `public/js/app.js`, `public/js/net.js` |
+| Bottles and pouring (canvas) | `public/js/board.js` |
+| Sound (synthesized Web Audio) | `public/js/sound.js`; recorded files go in `public/sounds/` |
+| Admin dashboard | `public/admin.html` |
 
-### Modes
-Classic Battle, Speed Battle, Limited Moves, Best of Three (in rooms and against bots), Quick Match (rating-based, difficulty preference, 90 s timeout, never replaced with a bot), Tournament (4 players, knockout), Daily Challenge, Endless, Practice, and labeled AI bots (Beginner to Expert). Bots only make legal moves.
+### Environment
+`DATABASE_URL` (added by the Neon integration), `ADMIN_TOKEN` (admin dashboard), `GOOGLE_CLIENT_ID` (optional, turns on Google sign-in), `SOUND_FILES` (optional comma list of recorded sounds present in `public/sounds/`).
 
-### Configuration
-`PORT`, `DB_FILE`, `ADMIN_TOKEN` (otherwise one is generated into `data/admin-token.txt`), `GOOGLE_CLIENT_ID` (turns on Google sign-in and linking a guest account to Google).
-
-## Known gaps (honest list)
-- **Storage and scale:** SQLite plus in-memory state on one process. Running several servers needs Postgres + Redis behind the same interfaces (`db.js`, `hub.js` maps).
-- **Native apps:** the game is an installable PWA for Android, iOS and desktop browsers. There is no React Native build, and the code is plain JS modules, not TypeScript.
-- **Apple sign-in:** not set up (it needs an Apple developer account).
-- **Sound files and Lottie:** no third-party audio or Lottie files were downloaded. Sounds are synthesized; drop licensed files into `public/sounds/` to replace them.
-- **Mystery bottles:** used on Legendary and Impossible. Hidden layers are only hidden on screen, because the client receives the full board.
-- **Tilt angle:** set by real liquid volume, so it can go past the spec's 35–55° range as a bottle empties.
+## Known gaps
+- **Scale:** one global lock serialises all real-time actions. That's fine for hundreds of concurrent players, not for thousands. Sharding by match, or moving to a WebSocket host, would be the next step.
+- **Background tabs:** browsers slow polling in background tabs, so a player who leaves the tab for long may be marked disconnected.
+- **Native apps:** the game is an installable PWA (Android, iOS, desktop). There is no React Native build, and the code is plain JS, not TypeScript.
+- **Apple sign-in:** not set up.
+- **Sound files and Lottie:** no third-party audio or Lottie files were downloaded; sounds are synthesized.
+- **Mystery bottles:** hidden layers are only hidden on screen, because the client receives the full board.
+- **Tilt angle:** set by real liquid volume, so it can exceed 55° as a bottle empties.

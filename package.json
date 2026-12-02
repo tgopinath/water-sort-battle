@@ -4,13 +4,16 @@
   "description": "Real-time two-player competitive water sort puzzle",
   "type": "module",
   "private": true,
-  "engines": { "node": ">=22.5" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "@electric-sql/pglite": "^0.6.1",
+    "pg": "^8.23.1"
   }
 }
