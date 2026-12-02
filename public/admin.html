@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Water Sort Battle · Admin</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/css/app.css">
+<style>
+  main { padding-bottom: 40px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .kpis .stat b { font-size: 26px; }
+  .scroll { overflow-x: auto; }
+  .pill { padding: 2px 8px; border-radius: 99px; background: var(--card2); font-size: 12px; }
+  .pill.open { background: rgba(255,92,108,.2); color: #ff8c97; }
+</style>
+</head>
+<body class="hide-tabs">
+<div id="app">
+  <header class="appbar"><h1><span class="logo">Water Sort Battle</span> · Admin</h1><button class="btn sm ghost" id="logout">Lock</button></header>
+  <main id="m"></main>
+</div>
+<div id="toasts"></div>
+<script type="module">
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const t = (ms) => ms ? new Date(ms).toLocaleString() : '—';
+const dur = (ms) => ms ? `${Math.floor(ms / 60000)}m ${Math.round(ms / 1000) % 60}s` : '—';
+let token = sessionStorage.getItem('wsbAdmin') || '';
+let tab = 'overview';
+async function api(path, opts = {}) {
+  const r = await fetch('/api/admin/' + path, { ...opts, headers: { 'x-admin-token': token, 'content-type': 'application/json' }, body: opts.body ? JSON.stringify(opts.body) : undefined });
+  if (r.status === 401) { token = ''; sessionStorage.removeItem('wsbAdmin'); login(); throw new Error('unauthorized'); }
+  return r.json();
+}
+function login() {
+  $('#m').innerHTML = `<div class="card stack" style="max-width:420px;margin:10vh auto"><h3>Admin sign-in</h3>
+    <div class="small muted">Use the token in <code>data/admin-token.txt</code> or the ADMIN_TOKEN environment variable.</div>
+    <input id="tok" class="input" type="password" placeholder="Admin token" autocomplete="off"><button class="btn primary" id="go">Unlock</button></div>`;
+  $('#go').onclick = () => { token = $('#tok').value.trim(); sessionStorage.setItem('wsbAdmin', token); draw(); };
+}
+$('#logout').onclick = () => { sessionStorage.removeItem('wsbAdmin'); token = ''; login(); };
+const TABS = ['overview', 'live', 'reports', 'suspicious', 'players', 'matches', 'config'];
+async function draw() {
+  if (!token) return login();
+  const nav = `<div class="seg" style="margin:4px 0 14px">${TABS.map((k) => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>`;
+  let body = '';
+  try {
+    if (tab === 'overview' || tab === 'live') {
+      const o = await api('overview');
+      const L = o.live;
+      if (tab === 'overview') body = `<div class="kpis">
+        ${[['Registered', o.registered], ['Online now', L.online], ['Active 24h', o.active24h], ['DAU', o.dau], ['WAU', o.wau], ['Matches live', L.matches.length],
+           ['Completed matches', o.completedMatches], ['Avg duration', dur(o.avgDurationMs)], ['In queue', L.queue.length], ['Popular difficulty', o.popularDifficulty || '—'],
+           ['Open reports', o.openReports], ['Suspicious (24h)', o.suspicious24h], ['Banned', o.banned], ['Rooms open', L.rooms.length]].map(([k, v]) => `<div class="stat"><b>${esc(v)}</b><span>${k}</span></div>`).join('')}
+        </div><h2>Matches by difficulty</h2><div class="card">${o.byDifficulty.map((d) => `<div class="row"><span style="width:110px">${d.difficulty}</span><div class="pbar grow"><i style="width:${Math.min(100, d.n / Math.max(...o.byDifficulty.map((x) => x.n)) * 100)}%"></i></div><b>${d.n}</b></div>`).join('') || '<div class="muted">No matches yet.</div>'}</div>`;
+      else body = `<h2>Matches in progress</h2><div class="card scroll"><table><tr><th>Match</th><th>Kind</th><th>Difficulty</th><th>Status</th><th>Players</th></tr>
+          ${L.matches.map((m) => `<tr><td>${m.id.slice(0, 8)}</td><td>${m.kind} / ${m.mode}</td><td>${m.difficulty}</td><td>${m.status}</td><td>${m.players.map((p) => `${esc(p.username)} ${p.completed}/${p.total} · ${p.moves}mv ${p.connected ? '🟢' : '🔴'}`).join('<br>')}</td></tr>`).join('') || '<tr><td colspan=5 class="muted">None</td></tr>'}</table></div>
+        <h2>Matchmaking queue</h2><div class="card scroll"><table><tr><th>Player</th><th>Rating</th><th>Difficulty</th><th>Waiting</th></tr>
+          ${L.queue.map((q) => `<tr><td>${esc(q.username)}</td><td>${q.rating}</td><td>${q.difficulty}</td><td>${Math.round((Date.now() - q.joinedAt) / 1000)}s</td></tr>`).join('') || '<tr><td colspan=4 class="muted">Empty</td></tr>'}</table></div>
+        <h2>Active rooms</h2><div class="card scroll"><table><tr><th>Code</th><th>Status</th><th>Difficulty</th><th>Members</th><th>Expires</th></tr>
+          ${L.rooms.map((r) => `<tr><td><b>${r.code}</b></td><td>${r.status}</td><td>${r.difficulty} / ${r.mode}</td><td>${r.members.map((m) => `${esc(m.username)} (${m.role}${m.ready ? ', ready' : ''}${m.connected ? '' : ', offline'})`).join('<br>')}</td><td>${t(r.expiresAt)}</td></tr>`).join('') || '<tr><td colspan=5 class="muted">None</td></tr>'}</table></div>
+        <h2>Tournaments</h2><div class="card">${L.tournaments.map((x) => `<div>${x.code} · ${x.status} · ${x.players.map((p) => esc(p.username)).join(', ')}</div>`).join('') || '<div class="muted">None</div>'}</div>
+        <div class="small muted" style="margin-top:10px">Server uptime ${dur(L.uptimeMs)}. Auto-refreshes every 5s.</div>`;
+    }
+    if (tab === 'reports') {
+      const rows = await api('reports');
+      body = `<div class="card scroll"><table><tr><th>When</th><th>Reporter</th><th>Reported</th><th>Reason</th><th>Status</th><th></th></tr>
+        ${rows.map((r) => `<tr><td>${t(r.created_at)}</td><td>${esc(r.reporter)}</td><td>${esc(r.reported)} ${r.banned ? '⛔' : ''}</td><td>${esc(r.reason)}</td><td><span class="pill ${r.status}">${r.status}</span></td>
+          <td><button class="btn sm ghost" data-res="${r.id}">Resolve</button> <button class="btn sm ghost" data-dis="${r.id}">Dismiss</button> <button class="btn sm danger" data-ban="${r.reported_id}" data-on="${r.banned ? 0 : 1}">${r.banned ? 'Unban' : 'Ban'}</button></td></tr>`).join('') || '<tr><td colspan=6 class="muted">No reports.</td></tr>'}</table></div>`;
+    }
+    if (tab === 'suspicious') {
+      const rows = await api('suspicious');
+      body = `<div class="card scroll"><table><tr><th>When</th><th>Player</th><th>Signal</th><th>Detail</th><th></th></tr>
+        ${rows.map((r) => `<tr><td>${t(r.created_at)}</td><td>${esc(r.username)}</td><td>${esc(r.kind)}</td><td><code>${esc(r.detail)}</code></td><td>${r.player_id ? `<button class="btn sm danger" data-ban="${r.player_id}" data-on="1">Ban</button>` : ''}</td></tr>`).join('') || '<tr><td colspan=5 class="muted">Nothing flagged.</td></tr>'}</table></div>`;
+    }
+    if (tab === 'players') {
+      const q = $('#q')?.value || '';
+      const rows = await api('users?q=' + encodeURIComponent(q));
+      body = `<div class="row" style="margin-bottom:10px"><input id="q" class="input grow" placeholder="Search username" value="${esc(q)}"><button class="btn violet" id="search">Search</button></div>
+        <div class="card scroll"><table><tr><th>Player</th><th>Rating</th><th>Matches</th><th>Disconnects</th><th>Last seen</th><th></th></tr>
+        ${rows.map((u) => `<tr><td>${u.online ? '🟢' : '⚪'} ${esc(u.username)} ${u.is_guest ? '<span class="pill">guest</span>' : ''} ${u.banned ? `<span class="pill open">banned: ${esc(u.ban_reason || '')}</span>` : ''}</td><td>${u.rating}</td>
+          <td>${u.total_matches ?? 0} (${u.wins ?? 0}W)</td><td>${u.disconnects ?? 0}</td><td>${t(u.last_seen)}</td><td><button class="btn sm ${u.banned ? 'ghost' : 'danger'}" data-ban="${u.id}" data-on="${u.banned ? 0 : 1}">${u.banned ? 'Unban' : 'Ban'}</button></td></tr>`).join('')}</table></div>`;
+    }
+    if (tab === 'matches') {
+      const rows = await api('matches');
+      body = `<div class="card scroll"><table><tr><th>Started</th><th>Kind</th><th>Difficulty</th><th>Players</th><th>Status</th><th>Winner</th><th>Duration</th></tr>
+        ${rows.map((m) => `<tr><td>${t(m.started_at)}</td><td>${m.kind} / ${m.mode}</td><td>${m.difficulty}</td><td>${esc(m.host)} vs ${esc(m.guest || (m.bot_level ? '🤖 ' + m.bot_level : '—'))}</td><td>${m.status}${m.end_reason ? ' · ' + m.end_reason : ''}</td><td>${esc(m.winner || '—')}</td><td>${m.completed_at ? dur(m.completed_at - m.started_at) : '—'}</td></tr>`).join('') || '<tr><td colspan=7 class="muted">No matches yet.</td></tr>'}</table></div>`;
+    }
+    if (tab === 'config') {
+      const c = await api('config');
+      const ALL = ['beginner', 'easy', 'normal', 'medium', 'hard', 'expert', 'master', 'insane', 'legendary', 'impossible'];
+      body = `<div class="card stack" style="max-width:560px">
+        ${[['graceMs', 'Reconnect grace period (ms)'], ['roomExpiryMs', 'Idle room expiry (ms)'], ['mmTimeoutMs', 'Matchmaking timeout (ms)'], ['countdownMs', 'Countdown before GO (ms)'], ['maxMatchMs', 'Match time limit (ms)']]
+          .map(([k, l]) => `<div class="field"><label>${l}</label><input class="input" data-cfg="${k}" type="number" min="1000" max="3600000" value="${c[k]}"></div>`).join('')}
+        <div class="field"><label>Enabled difficulties</label><div class="row wrap">${ALL.map((d) => `<label class="pill"><input type="checkbox" data-diff="${d}" ${c.disabledDifficulties.includes(d) ? '' : 'checked'}> ${d}</label>`).join('')}</div></div>
+        <button class="btn primary" id="saveCfg">Save configuration</button></div>`;
+    }
+  } catch (e) { if (e.message === 'unauthorized') return; body = `<div class="card">Error: ${esc(e.message)}</div>`; }
+  $('#m').innerHTML = nav + body;
+  document.querySelectorAll('[data-tab]').forEach((b) => b.onclick = () => { tab = b.dataset.tab; draw(); });
+  document.querySelectorAll('[data-ban]').forEach((b) => b.onclick = async () => {
+    const on = b.dataset.on === '1';
+    const reason = on ? prompt('Ban reason (shown to the player):', 'Violation of fair play') : null;
+    if (on && reason === null) return;
+    await api('ban/' + b.dataset.ban, { method: 'POST', body: { banned: on, reason } }); draw();
+  });
+  document.querySelectorAll('[data-res]').forEach((b) => b.onclick = async () => { await api('reports/' + b.dataset.res, { method: 'POST', body: { status: 'resolved' } }); draw(); });
+  document.querySelectorAll('[data-dis]').forEach((b) => b.onclick = async () => { await api('reports/' + b.dataset.dis, { method: 'POST', body: { status: 'dismissed' } }); draw(); });
+  $('#search') && ($('#search').onclick = draw);
+  $('#saveCfg') && ($('#saveCfg').onclick = async () => {
+    const patch = {}; document.querySelectorAll('[data-cfg]').forEach((i) => patch[i.dataset.cfg] = Number(i.value));
+    patch.disabledDifficulties = [...document.querySelectorAll('[data-diff]')].filter((i) => !i.checked).map((i) => i.dataset.diff);
+    await api('config', { method: 'PUT', body: patch }); alert('Saved.');
+  });
+}
+setInterval(() => { if (token && (tab === 'live' || tab === 'overview') && !document.hidden) draw(); }, 5000);
+draw();
+</script>
+</body>
+</html>

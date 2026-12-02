@@ -1,0 +1,16 @@
+{
+  "name": "water-sort-battle",
+  "version": "1.0.0",
+  "description": "Real-time two-player competitive water sort puzzle",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22.5" },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

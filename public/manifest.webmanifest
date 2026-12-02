@@ -1,0 +1,10 @@
+{
+  "name": "Water Sort Battle",
+  "short_name": "Sort Battle",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#120c2b",
+  "theme_color": "#120c2b",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
