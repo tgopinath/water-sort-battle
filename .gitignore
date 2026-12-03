@@ -4,3 +4,5 @@ data/
 .vercel
 .env*
 public/shared/
+firebase-service-account.json
+.rules-backup.txt

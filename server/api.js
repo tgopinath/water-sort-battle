@@ -1,15 +1,23 @@
-// HTTP API (REST + polling real-time endpoint). Runs as a Vercel function and in the local dev server.
+// HTTP API: REST + real-time actions. Runs as a Vercel function and in the local dev server.
+// Real-time flow: POST /api/act (actions) and POST /api/beat (heartbeat + housekeeping);
+// events reach the browser through a Firestore listener on wsb_inbox/{uid}/ev
+// (GET /api/events is the polling fallback used by tests and memory-mode dev).
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { openDb } from './db.js';
-import * as P from './players.js';
-import { withHub, readState, configOf, roomLookup, BOT_LEVELS } from './hub.js';
+import { openStore, P } from './store.js';
+import * as Pl from './players.js';
+import { withHub, loadConfig, saveConfig, roomLookup, BOT_LEVELS, presencePath } from './hub.js';
 import { generatePuzzle, replay, DIFFICULTIES, DIFF_BY_ID, MODES, hashSeed } from '../shared/engine.js';
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+// Public web config of the shared gopinath-apps project (safe to ship; access is enforced by rules).
+const FIREBASE_WEB = process.env.FIREBASE_WEB_CONFIG ? JSON.parse(process.env.FIREBASE_WEB_CONFIG) : {
+  apiKey: 'AIzaSyAAfa2HyBS5G2Jduael4xCK-Dx2QNncWms', authDomain: 'gopinath-apps.firebaseapp.com', projectId: 'gopinath-apps',
+  storageBucket: 'gopinath-apps.firebasestorage.app', messagingSenderId: '649205795156', appId: '1:649205795156:web:4c862128a89af5e98ae0c1',
+};
 const today = () => new Date().toISOString().slice(0, 10);
 const dailyDifficulty = (day) => ['normal', 'medium', 'hard', 'expert', 'hard', 'master', 'medium'][new Date(day + 'T00:00:00Z').getUTCDay()];
 const endlessDifficulty = (level) => DIFFICULTIES[Math.min(DIFFICULTIES.length - 1, Math.floor((level - 1) / 2))].id;
-const SOUND_FILES = (process.env.SOUND_FILES || '').split(',').filter(Boolean); // recorded sounds present in /public/sounds
+const SOUND_FILES = (process.env.SOUND_FILES || '').split(',').filter(Boolean);
 
 function json(res, code, body) {
   res.statusCode = code;
@@ -28,334 +36,352 @@ function rateLimited(ip) {
   const now = Date.now(); const w = ipHits.get(ip) || { n: 0, at: now };
   if (now - w.at > 60000) { w.n = 0; w.at = now; }
   w.n++; ipHits.set(ip, w);
-  return w.n > 900; // per warm instance; polling ~2.5 req/s per player
+  return w.n > 600;
 }
-let adminTokenMemo = null;
-function adminToken() {
-  if (process.env.ADMIN_TOKEN) return process.env.ADMIN_TOKEN;
-  if (!adminTokenMemo) adminTokenMemo = randomBytes(18).toString('base64url');
-  return adminTokenMemo;
-}
+let adminMemo = null;
+const adminToken = () => process.env.ADMIN_TOKEN || (adminMemo ??= randomBytes(18).toString('base64url'));
 export const localAdminToken = adminToken;
+function isAdmin(req) {
+  const a = Buffer.from(String(req.headers['x-admin-token'] || '')), b = Buffer.from(adminToken());
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 export async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.searchParams.get('__p') != null ? '/api/' + url.searchParams.get('__p') : url.pathname;
-  const m = req.method;
   res.setHeader('x-content-type-options', 'nosniff');
   try {
     const ip = (req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket?.remoteAddress || '?';
     if (rateLimited(ip)) return json(res, 429, { error: 'rate_limited' });
     let body = {};
-    if (['POST', 'PATCH', 'PUT'].includes(m)) { try { body = await readBody(req); } catch { return json(res, 400, { error: 'bad_request' }); } }
-    const db = await openDb();
-    return await route(db, req, res, p, m, url, body);
+    if (['POST', 'PATCH', 'PUT'].includes(req.method)) { try { body = await readBody(req); } catch { return json(res, 400, { error: 'bad_request' }); } }
+    const store = await openStore();
+    return await route(store, req, res, p, req.method, url, body);
   } catch (e) {
     console.error(e);
     if (!res.headersSent) json(res, 500, { error: 'server_error' });
   }
 }
 
-async function authUser(db, req) {
+async function authUser(store, req) {
   const h = req.headers.authorization || '';
-  const u = await P.byToken(db, h.startsWith('Bearer ') ? h.slice(7) : null);
-  return u && !u.banned ? u : null;
+  return Pl.byToken(store, h.startsWith('Bearer ') ? h.slice(7) : null);
 }
-function isAdmin(req) {
-  const a = Buffer.from(String(req.headers['x-admin-token'] || '')), b = Buffer.from(adminToken());
-  return a.length === b.length && timingSafeEqual(a, b);
+const firebaseToken = async (store, uid) => (store.auth ? store.auth.createCustomToken(uid) : null);
+async function onlineSet(store, ids, cfg) {
+  if (!ids.length) return new Set();
+  const docs = await store.getMany(ids.map(presencePath));
+  return new Set(ids.filter((id, i) => docs[i] && Date.now() - docs[i].at < cfg.presenceMs));
 }
 
-async function leaderboard(db, scope, user, { difficulty, country }, online) {
-  const limit = 50;
-  const row = (r) => ({ id: r.id, username: r.username, avatar: r.avatar, rating: r.rating, tier: P.tierFor(r.rating), level: r.level,
-    country: r.show_country ? r.country : null, value: r.value, online: online(r.id) });
+async function leaderboard(store, scope, user, { difficulty, country }, cfg) {
+  const LIMIT = 50;
+  let rows;
+  const users = `${P}users`;
   if (scope === 'friends' && user) {
-    const ids = [user.id, ...(await db.all(`SELECT CASE WHEN user_id = ? THEN friend_id ELSE user_id END AS fid FROM friendships WHERE (user_id = ? OR friend_id = ?) AND status = 'accepted'`, user.id, user.id, user.id)).map((r) => r.fid)];
-    return (await db.q(`SELECT *, rating AS value FROM users WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY rating DESC`, ids)).map(row);
-  }
-  if (scope === 'weekly' || scope === 'monthly') {
-    const since = Date.now() - (scope === 'weekly' ? 7 : 30) * 86400000;
-    return (await db.all(`SELECT u.id, u.username, u.avatar, u.rating, u.level, u.country, u.show_country,
-        SUM(CASE WHEN h.result = 'win' THEN 3 WHEN h.result = 'draw' THEN 1 ELSE 0 END) AS pts,
-        SUM(CASE WHEN h.result = 'win' THEN 1 ELSE 0 END) AS value
-      FROM match_history h JOIN users u ON u.id = h.player_id WHERE h.played_at > ? AND u.banned = 0
-      GROUP BY u.id ORDER BY pts DESC, u.rating DESC LIMIT ?`, since, limit)).map(row);
-  }
-  if (scope === 'country') {
+    const fr = (await store.query(`${P}friends`, { where: [['users', 'array-contains', user.id]] })).filter((r) => r.status === 'accepted');
+    const ids = [user.id, ...fr.map((r) => r.users.find((x) => x !== user.id))];
+    rows = (await store.getMany(ids.map(Pl.U))).map((u, i) => u && { id: ids[i], ...u, value: u.rating }).filter(Boolean).sort((a, b) => b.value - a.value);
+  } else if (scope === 'weekly' || scope === 'monthly') {
+    const [k, w, pts] = scope === 'weekly' ? ['weekKey', 'weekWins', 'weekPts'] : ['monthKey', 'monthWins', 'monthPts'];
+    rows = (await store.query(users, { where: [[k, '==', scope === 'weekly' ? Pl.weekKey() : Pl.monthKey()]] }))
+      .filter((u) => (u[pts] || 0) > 0).map((u) => ({ ...u, value: u[w] || 0, pts: u[pts] || 0 }))
+      .sort((a, b) => b.pts - a.pts || b.rating - a.rating);
+  } else if (scope === 'country') {
     const c = country || user?.country;
     if (!c) return [];
-    return (await db.all(`SELECT *, rating AS value FROM users WHERE country = ? AND show_country = 1 AND banned = 0 ORDER BY rating DESC LIMIT ?`, c, limit)).map(row);
-  }
-  if (scope === 'difficulty') {
+    rows = (await store.query(users, { where: [['country', '==', c]] })).filter((u) => u.showCountry).map((u) => ({ ...u, value: u.rating })).sort((a, b) => b.value - a.value);
+  } else if (scope === 'difficulty') {
     const d = DIFF_BY_ID[difficulty] ? difficulty : 'normal';
-    return (await db.all(`SELECT u.id, u.username, u.avatar, u.rating, u.level, u.country, u.show_country, MIN(h.time_ms) AS value
-      FROM match_history h JOIN users u ON u.id = h.player_id WHERE h.difficulty = ? AND h.result = 'win' AND h.time_ms IS NOT NULL AND u.banned = 0
-      GROUP BY u.id ORDER BY value ASC LIMIT ?`, d, limit)).map(row);
+    rows = (await store.query(users, { orderBy: [`bestWin.${d}`, 'asc'], limit: LIMIT * 2 })).map((u) => ({ ...u, value: u.bestWin[d] }));
+  } else if (scope === 'daily') {
+    const ds = (await store.query(`${P}daily`, { where: [['day', '==', today()]] })).sort((a, b) => a.timeMs - b.timeMs || a.moves - b.moves).slice(0, LIMIT * 2);
+    const us = await store.getMany(ds.map((d) => Pl.U(d.uid)));
+    rows = ds.map((d, i) => us[i] && { id: d.uid, ...us[i], value: d.timeMs, moves: d.moves }).filter(Boolean);
+  } else if (scope === 'endless') {
+    rows = (await store.query(users, { orderBy: ['endlessBest', 'desc'], limit: LIMIT * 2 })).filter((u) => u.endlessBest > 0).map((u) => ({ ...u, value: u.endlessBest }));
+  } else {
+    rows = (await store.query(users, { orderBy: ['rating', 'desc'], limit: LIMIT * 2 })).map((u) => ({ ...u, value: u.rating }));
   }
-  if (scope === 'daily') {
-    return (await db.all(`SELECT u.*, d.time_ms AS value, d.moves FROM daily_results d JOIN users u ON u.id = d.player_id
-      WHERE d.day = ? AND u.banned = 0 ORDER BY d.time_ms ASC, d.moves ASC LIMIT ?`, today(), limit)).map((r) => ({ ...row(r), moves: r.moves }));
-  }
-  if (scope === 'endless') {
-    return (await db.all(`SELECT u.id, u.username, u.avatar, u.rating, u.level, u.country, u.show_country, MAX(e.levels) AS value
-      FROM endless_scores e JOIN users u ON u.id = e.player_id WHERE u.banned = 0 GROUP BY u.id ORDER BY value DESC LIMIT ?`, limit)).map(row);
-  }
-  return (await db.all(`SELECT *, rating AS value FROM users WHERE banned = 0 ORDER BY rating DESC LIMIT ?`, limit)).map(row);
+  rows = rows.filter((u) => !u.banned).slice(0, LIMIT);
+  const on = await onlineSet(store, rows.map((r) => r.id), cfg);
+  return rows.map((r) => ({ id: r.id, username: r.username, avatar: r.avatar, rating: r.rating, tier: Pl.tierFor(r.rating), level: r.level,
+    country: r.showCountry ? r.country : null, value: r.value, moves: r.moves, online: on.has(r.id) }));
 }
 
-async function route(db, req, res, p, m, url, body) {
+async function route(store, req, res, p, m, url, body) {
+  const cfg = await loadConfig(store);
   if (p === '/api/config' && m === 'GET') {
-    const cfg = configOf(await readState(db));
-    return json(res, 200, { googleClientId: GOOGLE_CLIENT_ID || null, appleEnabled: false, difficulties: DIFFICULTIES.filter((d) => !cfg.disabledDifficulties.includes(d.id)),
-      modes: MODES, bots: Object.fromEntries(Object.entries(BOT_LEVELS).map(([k, v]) => [k, v.name])), graceMs: cfg.graceMs, serverNow: Date.now() });
+    return json(res, 200, { googleClientId: GOOGLE_CLIENT_ID || null, appleEnabled: false, firebase: store.kind === 'firestore' ? FIREBASE_WEB : null,
+      difficulties: DIFFICULTIES.filter((d) => !cfg.disabledDifficulties.includes(d.id)), modes: MODES,
+      bots: Object.fromEntries(Object.entries(BOT_LEVELS).map(([k, v]) => [k, v.name])), graceMs: cfg.graceMs, serverNow: Date.now() });
   }
   if (p === '/api/sounds' && m === 'GET') return json(res, 200, SOUND_FILES);
-  if (p === '/api/healthz') return json(res, 200, { ok: true });
+  if (p === '/api/healthz') return json(res, 200, { ok: true, store: store.kind });
   if (p === '/api/auth/guest' && m === 'POST') {
-    const { token, user } = await P.createGuest(db, body.username);
-    return json(res, 200, { token, user: await P.publicProfile(db, user) });
+    const { token, user } = await Pl.createGuest(store, body.username);
+    return json(res, 200, { token, user: Pl.publicProfile(user), firebaseToken: await firebaseToken(store, user.id) });
   }
   if (p === '/api/auth/google' && m === 'POST') {
     if (!GOOGLE_CLIENT_ID) return json(res, 400, { error: 'google_not_configured' });
     const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(body.credential || ''))).catch(() => null);
     const info = r && r.ok ? await r.json() : null;
     if (!info || info.aud !== GOOGLE_CLIENT_ID || !info.sub || info.email_verified === 'false') return json(res, 401, { error: 'invalid_google_token' });
-    const existing = await db.one('SELECT * FROM users WHERE google_sub = ?', info.sub);
-    const current = await authUser(db, req);
-    if (existing) {
-      if (existing.banned) return json(res, 403, { error: 'banned' });
-      const token = randomBytes(32).toString('base64url');
-      await db.run('UPDATE users SET token_hash = ? WHERE id = ?', P.hashToken(token), existing.id);
-      return json(res, 200, { token, user: await P.publicProfile(db, await P.byId(db, existing.id)) });
+    const link = await store.get(`${P}google/${info.sub}`);
+    const current = await authUser(store, req);
+    if (link) {
+      const u = await Pl.byId(store, link.uid);
+      if (!u || u.banned) return json(res, 403, { error: 'banned' });
+      return json(res, 200, { token: await Pl.issueToken(store, u.id), user: Pl.publicProfile(u), firebaseToken: await firebaseToken(store, u.id) });
     }
     if (current) {
-      await db.run('UPDATE users SET google_sub = ?, email = ?, is_guest = 0 WHERE id = ?', info.sub, info.email || null, current.id);
-      return json(res, 200, { user: await P.publicProfile(db, await P.byId(db, current.id)), linked: true });
+      await store.set(`${P}google/${info.sub}`, { uid: current.id });
+      await store.set(Pl.U(current.id), { isGuest: false, email: info.email || null }, true);
+      return json(res, 200, { user: Pl.publicProfile(await Pl.byId(store, current.id)), linked: true });
     }
-    const { token, user } = await P.createGuest(db, info.given_name || info.name);
-    await db.run('UPDATE users SET google_sub = ?, email = ?, is_guest = 0 WHERE id = ?', info.sub, info.email || null, user.id);
-    return json(res, 200, { token, user: await P.publicProfile(db, await P.byId(db, user.id)) });
+    const { token, user } = await Pl.createGuest(store, info.given_name || info.name, { isGuest: false, email: info.email || null });
+    await store.set(`${P}google/${info.sub}`, { uid: user.id });
+    return json(res, 200, { token, user: Pl.publicProfile(user), firebaseToken: await firebaseToken(store, user.id) });
   }
   const rm = p.match(/^\/api\/rooms\/([A-Za-z0-9]{1,12})$/);
-  if (rm && m === 'GET') return json(res, 200, await roomLookup(db, rm[1]));
-
-  const live = await readState(db);
-  const cfg = configOf(live);
-  const online = (id) => !!live.presence[id] && Date.now() - live.presence[id] < cfg.presenceMs;
-
+  if (rm && m === 'GET') return json(res, 200, await roomLookup(store, rm[1]));
   if (p === '/api/leaderboard' && m === 'GET') {
-    return json(res, 200, { scope: url.searchParams.get('scope') || 'global', rows: await leaderboard(db, url.searchParams.get('scope'), await authUser(db, req),
-      { difficulty: url.searchParams.get('difficulty'), country: url.searchParams.get('country') }, online) });
+    return json(res, 200, { scope: url.searchParams.get('scope') || 'global', rows: await leaderboard(store, url.searchParams.get('scope'), await authUser(store, req),
+      { difficulty: url.searchParams.get('difficulty'), country: url.searchParams.get('country') }, cfg) });
   }
   const pu = p.match(/^\/api\/users\/([\w-]{36})$/);
   if (pu && m === 'GET') {
-    const u = await P.byId(db, pu[1]);
-    return u ? json(res, 200, await P.publicProfile(db, u, { online: online(u.id) })) : json(res, 404, { error: 'not_found' });
+    const u = await Pl.byId(store, pu[1]);
+    return u ? json(res, 200, Pl.publicProfile(u, { online: (await onlineSet(store, [u.id], cfg)).has(u.id) })) : json(res, 404, { error: 'not_found' });
   }
 
   // ----- admin -----
   if (p.startsWith('/api/admin/')) {
     if (!isAdmin(req)) return json(res, 401, { error: 'unauthorized' });
     const now = Date.now();
-    const c = async (sql, ...a) => (await db.one(sql, ...a)).n;
     if (p === '/api/admin/overview') {
-      const snap = await withHub(db, (hub) => hub.adminSnapshot());
+      const live = await withHub(store, (hub) => hub.adminSnapshot());
+      const recent = await store.query(`${P}matches`, { orderBy: ['createdAt', 'desc'], limit: 500 });
+      const fin = recent.filter((x) => x.status === 'finished' && x.completedAt > x.startedAt);
+      const byDiff = {};
+      for (const x of recent) byDiff[x.difficulty] = (byDiff[x.difficulty] || 0) + 1;
+      const weekAgo = new Date(now - 7 * 86400000).toISOString().slice(0, 10);
+      const wauRows = await store.query(`${P}activity`, { where: [['day', '>=', weekAgo]] });
       return json(res, 200, {
-        registered: await c('SELECT COUNT(*) AS n FROM users'), banned: await c('SELECT COUNT(*) AS n FROM users WHERE banned = 1'),
-        active24h: await c('SELECT COUNT(*) AS n FROM users WHERE last_seen > ?', now - 86400000),
-        dau: await c('SELECT COUNT(DISTINCT player_id) AS n FROM activity WHERE day >= ?', today()),
-        wau: await c('SELECT COUNT(DISTINCT player_id) AS n FROM activity WHERE day >= ?', new Date(now - 7 * 86400000).toISOString().slice(0, 10)),
-        completedMatches: await c(`SELECT COUNT(*) AS n FROM matches WHERE status IN ('finished','draw')`),
-        avgDurationMs: Number((await db.one(`SELECT AVG(completed_at - started_at) AS a FROM matches WHERE status = 'finished' AND completed_at > started_at`)).a) || 0,
-        popularDifficulty: (await db.one(`SELECT difficulty, COUNT(*) AS n FROM matches GROUP BY difficulty ORDER BY n DESC LIMIT 1`))?.difficulty || null,
-        byDifficulty: (await db.all(`SELECT difficulty, COUNT(*) AS n FROM matches GROUP BY difficulty`)).map((r) => ({ ...r, n: Number(r.n) })),
-        openReports: await c(`SELECT COUNT(*) AS n FROM reports WHERE status = 'open'`),
-        suspicious24h: await c('SELECT COUNT(*) AS n FROM suspicious WHERE created_at > ?', now - 86400000),
-        live: snap,
+        registered: await store.count(`${P}users`), banned: await store.count(`${P}users`, { where: [['banned', '==', true]] }),
+        active24h: await store.count(`${P}users`, { where: [['lastSeen', '>', now - 86400000]] }),
+        dau: await store.count(`${P}activity`, { where: [['day', '==', today()]] }), wau: new Set(wauRows.map((r) => r.uid)).size,
+        completedMatches: recent.filter((x) => x.status === 'finished' || x.status === 'draw').length,
+        avgDurationMs: fin.length ? fin.reduce((s, x) => s + (x.completedAt - x.startedAt), 0) / fin.length : 0,
+        popularDifficulty: Object.entries(byDiff).sort((a, b) => b[1] - a[1])[0]?.[0] || null,
+        byDifficulty: Object.entries(byDiff).map(([difficulty, n]) => ({ difficulty, n })),
+        openReports: await store.count(`${P}reports`, { where: [['status', '==', 'open']] }),
+        suspicious24h: await store.count(`${P}suspicious`, { where: [['createdAt', '>', now - 86400000]] }),
+        live,
       });
     }
-    if (p === '/api/admin/reports') return json(res, 200, await db.all(`SELECT r.*, a.username AS reporter, b.username AS reported, b.banned
-        FROM reports r LEFT JOIN users a ON a.id = r.reporter_id LEFT JOIN users b ON b.id = r.reported_id ORDER BY (r.status = 'open') DESC, r.created_at DESC LIMIT 200`));
-    const ar = p.match(/^\/api\/admin\/reports\/(\d+)$/);
-    if (ar && m === 'POST') { await db.run('UPDATE reports SET status = ? WHERE id = ?', ['open', 'resolved', 'dismissed'].includes(body.status) ? body.status : 'resolved', Number(ar[1])); return json(res, 200, { ok: true }); }
+    if (p === '/api/admin/reports') {
+      const rows = await store.query(`${P}reports`, { orderBy: ['createdAt', 'desc'], limit: 200 });
+      const ids = [...new Set(rows.flatMap((r) => [r.reporterId, r.reportedId]))];
+      const us = await store.getMany(ids.map(Pl.U)); const name = Object.fromEntries(ids.map((id, i) => [id, us[i]]));
+      return json(res, 200, rows.sort((a, b) => (b.status === 'open') - (a.status === 'open')).map((r) => ({ id: r.id, created_at: r.createdAt, reason: r.reason, status: r.status,
+        reporter: name[r.reporterId]?.username, reported: name[r.reportedId]?.username, reported_id: r.reportedId, banned: name[r.reportedId]?.banned ? 1 : 0 })));
+    }
+    const ar = p.match(/^\/api\/admin\/reports\/([\w-]+)$/);
+    if (ar && m === 'POST') { await store.set(`${P}reports/${ar[1]}`, { status: ['open', 'resolved', 'dismissed'].includes(body.status) ? body.status : 'resolved' }, true); return json(res, 200, { ok: true }); }
     const ab = p.match(/^\/api\/admin\/ban\/([\w-]{36})$/);
     if (ab && m === 'POST') {
-      await db.run('UPDATE users SET banned = ?, ban_reason = ? WHERE id = ?', body.banned ? 1 : 0, body.reason || null, ab[1]);
-      if (body.banned) await withHub(db, (hub) => hub.kickUser(ab[1], body.reason || 'banned'));
+      await store.set(Pl.U(ab[1]), { banned: !!body.banned, banReason: body.reason || null }, true);
+      if (body.banned) await withHub(store, (hub) => hub.kickUser(ab[1], body.reason || 'banned'));
       return json(res, 200, { ok: true });
     }
     if (p === '/api/admin/users') {
-      const rows = await db.all(`SELECT u.id, u.username, u.rating, u.level, u.banned, u.ban_reason, u.is_guest, u.created_at, u.last_seen, s.total_matches, s.wins, s.disconnects
-        FROM users u LEFT JOIN player_statistics s ON s.player_id = u.id WHERE u.username ILIKE ? ORDER BY u.last_seen DESC LIMIT 100`, '%' + (url.searchParams.get('q') || '') + '%');
-      return json(res, 200, rows.map((u) => ({ ...u, online: online(u.id) })));
+      const q = (url.searchParams.get('q') || '').toLowerCase();
+      const rows = q ? await store.query(`${P}users`, { orderBy: ['usernameLower', 'asc'], startAt: q, endAt: q + '', limit: 100 })
+        : await store.query(`${P}users`, { orderBy: ['lastSeen', 'desc'], limit: 100 });
+      const on = await onlineSet(store, rows.map((r) => r.id), cfg);
+      return json(res, 200, rows.map((u) => ({ id: u.id, username: u.username, rating: u.rating, level: u.level, banned: u.banned ? 1 : 0, ban_reason: u.banReason,
+        is_guest: u.isGuest ? 1 : 0, created_at: u.createdAt, last_seen: u.lastSeen, total_matches: u.stats?.totalMatches, wins: u.stats?.wins, disconnects: u.stats?.disconnects, online: on.has(u.id) })));
     }
-    if (p === '/api/admin/matches') return json(res, 200, await db.all(`SELECT m.*, h.username AS host, g.username AS guest, w.username AS winner
-        FROM matches m LEFT JOIN users h ON h.id = m.host_id LEFT JOIN users g ON g.id = m.guest_id LEFT JOIN users w ON w.id = m.winner_id
-        ORDER BY m.started_at DESC LIMIT 200`));
-    if (p === '/api/admin/suspicious') return json(res, 200, await db.all(`SELECT s.*, u.username FROM suspicious s LEFT JOIN users u ON u.id = s.player_id ORDER BY s.created_at DESC LIMIT 200`));
+    if (p === '/api/admin/matches') {
+      const rows = await store.query(`${P}matches`, { orderBy: ['createdAt', 'desc'], limit: 200 });
+      return json(res, 200, rows.map((x) => ({ id: x.id, kind: x.kind, mode: x.mode, difficulty: x.difficulty, status: x.status, end_reason: x.endReason,
+        started_at: x.startedAt, completed_at: x.completedAt, host: x.hostName, guest: x.botLevel ? null : x.guestName, bot_level: x.botLevel,
+        winner: x.winnerId ? (x.winnerId.startsWith('bot:') ? 'AI' : x.winnerId === x.playerIds?.[0] ? x.hostName : x.guestName) : null })));
+    }
+    if (p === '/api/admin/suspicious') {
+      const rows = await store.query(`${P}suspicious`, { orderBy: ['createdAt', 'desc'], limit: 200 });
+      const ids = [...new Set(rows.map((r) => r.playerId).filter(Boolean))];
+      const us = await store.getMany(ids.map(Pl.U)); const name = Object.fromEntries(ids.map((id, i) => [id, us[i]?.username]));
+      return json(res, 200, rows.map((r) => ({ created_at: r.createdAt, player_id: r.playerId, username: name[r.playerId], kind: r.kind, detail: r.detail })));
+    }
     if (p === '/api/admin/config' && m === 'GET') return json(res, 200, cfg);
-    if (p === '/api/admin/config' && m === 'PUT') return json(res, 200, await withHub(db, (hub) => hub.setConfig(body)));
+    if (p === '/api/admin/config' && m === 'PUT') return json(res, 200, await saveConfig(store, body));
     return json(res, 404, { error: 'not_found' });
   }
 
   // ----- authenticated -----
-  const me = await authUser(db, req);
-  if (!me) {
-    const h = req.headers.authorization || '';
-    const u = await P.byToken(db, h.startsWith('Bearer ') ? h.slice(7) : null);
-    if (u?.banned) return json(res, 403, { error: 'banned', reason: u.ban_reason });
-    return json(res, 401, { error: 'unauthorized' });
-  }
+  const me = await authUser(store, req);
+  if (!me) return json(res, 401, { error: 'unauthorized' });
+  if (me.banned) return json(res, 403, { error: 'banned', reason: me.banReason });
 
-  // real-time: send queued actions + receive events in one round trip
-  if (p === '/api/rt' && m === 'POST') {
+  if (p === '/api/auth/firebase' && m === 'POST') return json(res, 200, { firebaseToken: await firebaseToken(store, me.id), uid: me.id });
+  if (p === '/api/act' && m === 'POST') {
     const msgs = Array.isArray(body.msgs) ? body.msgs.slice(0, 25) : [];
-    let cursor = Number(body.since) || 0;
-    if (!cursor) cursor = Number((await db.one('SELECT COALESCE(MAX(id), 0) AS id FROM events')).id);
-    await withHub(db, async (hub) => {
-      await hub.poll(me.id);
-      for (const msg of msgs) await hub.onMessage(me.id, msg);
-    });
-    const rows = await db.all('SELECT id, payload FROM events WHERE user_id = ? AND id > ? ORDER BY id LIMIT 300', me.id, cursor);
-    if (Math.random() < 0.02) await db.run('DELETE FROM events WHERE created_at < ?', Date.now() - 5 * 60000);
-    if (Math.random() < 0.05) await P.touch(db, me.id);
-    const last = rows.length ? rows[rows.length - 1].id : cursor;
-    return json(res, 200, { cursor: last, now: Date.now(), events: rows.map((r) => (typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload)) });
+    // A batch of moves for one match only locks that match; anything else also uses the lobby.
+    await withHub(store, async (hub) => { for (const msg of msgs) await hub.onMessage(me.id, msg); });
+    return json(res, 200, { ok: true, now: Date.now() });
+  }
+  if (p === '/api/beat' && m === 'POST') {
+    await withHub(store, async (hub) => { await hub.beat(me.id); await hub.tick(me.id); });
+    if (Math.random() < 0.05) await Pl.touch(store, me.id);
+    if (Math.random() < 0.03) { // prune this player's delivered events
+      const old = await store.query(`${P}inbox/${me.id}/ev`, { where: [['at', '<', (Date.now() - 5 * 60000) * 1000]], limit: 200 });
+      if (old.length) await store.batch(old.map((r) => ({ path: `${P}inbox/${me.id}/ev/${r.id}`, del: true })));
+    }
+    return json(res, 200, { ok: true, now: Date.now() });
+  }
+  if (p === '/api/events' && m === 'GET') {
+    const since = Number(url.searchParams.get('since')) || 0;
+    const rows = since ? await store.query(`${P}inbox/${me.id}/ev`, { where: [['at', '>', since]], orderBy: ['at', 'asc'], limit: 300 }) : [];
+    return json(res, 200, { cursor: rows.length ? rows[rows.length - 1].at : since || Date.now() * 1000, now: Date.now(), events: rows.map((r) => JSON.parse(r.p)) });
   }
 
-  if (p === '/api/me' && m === 'GET') { await P.touch(db, me.id); return json(res, 200, await P.publicProfile(db, me)); }
+  if (p === '/api/me' && m === 'GET') { await Pl.touch(store, me.id); return json(res, 200, Pl.publicProfile(me)); }
   if (p === '/api/me' && m === 'PATCH') {
     if (body.username !== undefined) {
-      const n = P.sanitizeName(body.username);
-      if (n.length < 3) return json(res, 400, { error: 'name_too_short' });
-      const taken = await P.byName(db, n);
-      if (taken && taken.id !== me.id) return json(res, 409, { error: 'name_taken' });
-      await db.run('UPDATE users SET username = ? WHERE id = ?', n, me.id);
+      const r = await Pl.rename(store, me.id, me.username, body.username);
+      if (r.error) return json(res, r.error === 'name_taken' ? 409 : 400, { error: r.error });
     }
-    if (typeof body.avatar === 'string' && [...body.avatar].length <= 2) await db.run('UPDATE users SET avatar = ? WHERE id = ?', body.avatar, me.id);
-    if (body.country !== undefined) await db.run('UPDATE users SET country = ? WHERE id = ?', /^[A-Z]{2}$/.test(body.country) ? body.country : null, me.id);
-    if (body.showCountry !== undefined) await db.run('UPDATE users SET show_country = ? WHERE id = ?', body.showCountry ? 1 : 0, me.id);
-    return json(res, 200, await P.publicProfile(db, await P.byId(db, me.id)));
+    const patch = {};
+    if (typeof body.avatar === 'string' && [...body.avatar].length <= 2) patch.avatar = body.avatar;
+    if (body.country !== undefined) patch.country = /^[A-Z]{2}$/.test(body.country) ? body.country : null;
+    if (body.showCountry !== undefined) patch.showCountry = !!body.showCountry;
+    if (Object.keys(patch).length) await store.set(Pl.U(me.id), patch, true);
+    return json(res, 200, Pl.publicProfile(await Pl.byId(store, me.id)));
   }
-  if (p === '/api/history' && m === 'GET') return json(res, 200, await db.all(`SELECT * FROM match_history WHERE player_id = ? ORDER BY played_at DESC LIMIT 50`, me.id));
+  const history = async () => (await store.query(`${P}history`, { where: [['playerId', '==', me.id]] })).sort((a, b) => b.playedAt - a.playedAt);
+  if (p === '/api/history' && m === 'GET') {
+    return json(res, 200, (await history()).slice(0, 50).map((h) => ({ match_id: h.matchId, opponent_id: h.opponentId, opponent_name: h.opponentName, result: h.result,
+      rating_change: h.ratingChange, difficulty: h.difficulty, mode: h.mode, time_ms: h.timeMs, moves: h.moves, played_at: h.playedAt })));
+  }
   if (p === '/api/recent-opponents' && m === 'GET') {
-    const rows = await db.all(`SELECT opponent_id, MAX(played_at) AS at FROM match_history WHERE player_id = ? AND opponent_id IS NOT NULL
-      GROUP BY opponent_id ORDER BY at DESC LIMIT 15`, me.id);
-    const out = [];
-    for (const r of rows) out.push({ ...(await P.publicProfile(db, await P.byId(db, r.opponent_id), { withStats: false, online: online(r.opponent_id) })), lastPlayed: r.at });
-    return json(res, 200, out);
+    const seen = new Map();
+    for (const h of await history()) if (h.opponentId && !seen.has(h.opponentId)) seen.set(h.opponentId, h.playedAt);
+    const ids = [...seen.keys()].slice(0, 15);
+    const us = await store.getMany(ids.map(Pl.U)), on = await onlineSet(store, ids, cfg);
+    return json(res, 200, ids.map((id, i) => us[i] && { ...Pl.publicProfile({ id, ...us[i] }, { withStats: false, online: on.has(id) }), lastPlayed: seen.get(id) }).filter(Boolean));
   }
+  const pairId = (a, b) => [a, b].sort().join('_');
+  const notify = (uid, msg) => withHub(store, (hub) => hub.send(uid, msg));
   if (p === '/api/friends' && m === 'GET') {
-    const rows = await db.all(`SELECT * FROM friendships WHERE user_id = ? OR friend_id = ?`, me.id, me.id);
-    const blocked = (await db.all('SELECT blocked_id FROM blocks WHERE user_id = ?', me.id)).map((r) => r.blocked_id);
-    const out = { friends: [], incoming: [], outgoing: [], blocked: [] };
-    for (const id of blocked) out.blocked.push(await P.publicProfile(db, await P.byId(db, id), { withStats: false }));
-    for (const r of rows) {
-      const other = r.user_id === me.id ? r.friend_id : r.user_id;
-      const prof = await P.publicProfile(db, await P.byId(db, other), { withStats: false, online: online(other) });
-      if (r.status === 'accepted') out.friends.push(prof); else if (r.friend_id === me.id) out.incoming.push(prof); else out.outgoing.push(prof);
-    }
+    const rows = await store.query(`${P}friends`, { where: [['users', 'array-contains', me.id]] });
+    const blocked = (await store.query(`${P}blocks`, { where: [['by', '==', me.id]] })).map((r) => r.blocked);
+    const others = rows.map((r) => r.users.find((x) => x !== me.id));
+    const all = [...new Set([...others, ...blocked])];
+    const us = await store.getMany(all.map(Pl.U)), on = await onlineSet(store, all, cfg);
+    const prof = (id) => { const u = us[all.indexOf(id)]; return u && Pl.publicProfile({ id, ...u }, { withStats: false, online: on.has(id) }); };
+    const out = { friends: [], incoming: [], outgoing: [], blocked: blocked.map(prof).filter(Boolean) };
+    rows.forEach((r, i) => {
+      const pr = prof(others[i]); if (!pr) return;
+      if (r.status === 'accepted') out.friends.push(pr); else if (r.to === me.id) out.incoming.push(pr); else out.outgoing.push(pr);
+    });
     out.friends.sort((a, b) => b.online - a.online || b.rating - a.rating);
     return json(res, 200, out);
   }
-  const notify = (uid, msg) => withHub(db, (hub) => hub.send(uid, msg));
   if (p === '/api/friends' && m === 'POST') {
-    const target = body.userId ? await P.byId(db, body.userId) : await P.byName(db, P.sanitizeName(body.username));
+    const target = body.userId ? await Pl.byId(store, body.userId) : await Pl.byName(store, body.username);
     if (!target || target.id === me.id) return json(res, 404, { error: 'not_found' });
-    if (await db.one('SELECT 1 AS x FROM blocks WHERE user_id = ? AND blocked_id = ?', target.id, me.id)) return json(res, 404, { error: 'not_found' });
-    const reverse = await db.one('SELECT * FROM friendships WHERE user_id = ? AND friend_id = ?', target.id, me.id);
-    if (reverse) await db.run(`UPDATE friendships SET status = 'accepted' WHERE user_id = ? AND friend_id = ?`, target.id, me.id);
-    else await db.run(`INSERT INTO friendships VALUES (?, ?, 'pending', ?) ON CONFLICT DO NOTHING`, me.id, target.id, Date.now());
+    if (await store.get(`${P}blocks/${target.id}_${me.id}`)) return json(res, 404, { error: 'not_found' });
+    const id = pairId(me.id, target.id);
+    const cur = await store.get(`${P}friends/${id}`);
+    let status = 'pending';
+    if (cur && cur.status === 'pending' && cur.to === me.id) { status = 'accepted'; await store.set(`${P}friends/${id}`, { status }, true); }
+    else if (cur) status = cur.status;
+    else await store.set(`${P}friends/${id}`, { users: [me.id, target.id], from: me.id, to: target.id, status, createdAt: Date.now() });
     await notify(target.id, { t: 'friends.changed' });
-    return json(res, 200, { ok: true, status: reverse ? 'accepted' : 'pending' });
+    return json(res, 200, { ok: true, status });
   }
   const fa = p.match(/^\/api\/friends\/([\w-]{36})(\/accept)?$/);
   if (fa && m === 'POST' && fa[2]) {
-    await db.run(`UPDATE friendships SET status = 'accepted' WHERE user_id = ? AND friend_id = ?`, fa[1], me.id);
+    const id = pairId(me.id, fa[1]); const cur = await store.get(`${P}friends/${id}`);
+    if (cur && cur.to === me.id) await store.set(`${P}friends/${id}`, { status: 'accepted' }, true);
     await notify(fa[1], { t: 'friends.changed' });
     return json(res, 200, { ok: true });
   }
-  if (fa && m === 'DELETE') {
-    await db.run('DELETE FROM friendships WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)', me.id, fa[1], fa[1], me.id);
-    await notify(fa[1], { t: 'friends.changed' });
-    return json(res, 200, { ok: true });
-  }
+  if (fa && m === 'DELETE') { await store.del(`${P}friends/${pairId(me.id, fa[1])}`); await notify(fa[1], { t: 'friends.changed' }); return json(res, 200, { ok: true }); }
   const bl = p.match(/^\/api\/block\/([\w-]{36})$/);
   if (bl && m === 'POST') {
-    await db.tx(async (t) => {
-      await t.run('INSERT INTO blocks VALUES (?, ?, ?) ON CONFLICT DO NOTHING', me.id, bl[1], Date.now());
-      await t.run('DELETE FROM friendships WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)', me.id, bl[1], bl[1], me.id);
-    });
+    await store.batch([{ path: `${P}blocks/${me.id}_${bl[1]}`, data: { by: me.id, blocked: bl[1], createdAt: Date.now() } }, { path: `${P}friends/${pairId(me.id, bl[1])}`, del: true }]);
     return json(res, 200, { ok: true });
   }
-  if (bl && m === 'DELETE') { await db.run('DELETE FROM blocks WHERE user_id = ? AND blocked_id = ?', me.id, bl[1]); return json(res, 200, { ok: true }); }
+  if (bl && m === 'DELETE') { await store.del(`${P}blocks/${me.id}_${bl[1]}`); return json(res, 200, { ok: true }); }
   if (p === '/api/report' && m === 'POST') {
-    if (!(await P.byId(db, body.userId)) || body.userId === me.id) return json(res, 404, { error: 'not_found' });
-    const reason = String(body.reason || '').slice(0, 200) || 'unspecified';
-    if ((await db.one('SELECT COUNT(*) AS n FROM reports WHERE reporter_id = ? AND created_at > ?', me.id, Date.now() - 3600000)).n >= 10) return json(res, 429, { error: 'too_many_reports' });
-    await db.run('INSERT INTO reports (reporter_id, reported_id, match_id, reason, created_at) VALUES (?, ?, ?, ?, ?)', me.id, body.userId, body.matchId || null, reason, Date.now());
+    if (!(await Pl.byId(store, body.userId)) || body.userId === me.id) return json(res, 404, { error: 'not_found' });
+    const recent = (await store.query(`${P}reports`, { where: [['reporterId', '==', me.id]] })).filter((r) => r.createdAt > Date.now() - 3600000).length;
+    if (recent >= 10) return json(res, 429, { error: 'too_many_reports' });
+    await store.add(`${P}reports`, { reporterId: me.id, reportedId: body.userId, matchId: body.matchId || null, reason: String(body.reason || '').slice(0, 200) || 'unspecified', status: 'open', createdAt: Date.now() });
     return json(res, 200, { ok: true });
   }
 
-  // ----- solo sessions: server times + replays the move list -----
+  // ----- solo sessions: the server times the run and replays the move list -----
   if (p === '/api/solo/start' && m === 'POST') {
     const kind = ['practice', 'daily', 'endless'].includes(body.kind) ? body.kind : 'practice';
     let difficulty = DIFF_BY_ID[body.difficulty] ? body.difficulty : 'normal';
     let seed = Math.floor(Math.random() * 2 ** 31), meta = {};
     if (kind === 'daily') {
       const day = today();
-      if (await db.one('SELECT 1 AS x FROM daily_results WHERE day = ? AND player_id = ?', day, me.id)) return json(res, 409, { error: 'daily_done' });
+      if (await store.get(`${P}daily/${day}_${me.id}`)) return json(res, 409, { error: 'daily_done' });
       difficulty = dailyDifficulty(day); seed = hashSeed('daily-' + day); meta = { day };
     }
     if (kind === 'endless') { meta = { level: 1, startedAt: Date.now() }; difficulty = endlessDifficulty(1); }
     const puzzle = generatePuzzle(seed, difficulty);
     const id = randomUUID();
-    await db.run('INSERT INTO solo_sessions VALUES (?, ?, ?, ?, ?, ?, 0, ?)', id, me.id, kind, puzzle.seed, difficulty, Date.now(), JSON.stringify(meta));
+    await store.set(`${P}solo/${id}`, { uid: me.id, kind, seed: puzzle.seed, difficulty, startedAt: Date.now(), finished: false, meta });
     return json(res, 200, { sessionId: id, kind, difficulty, board: puzzle.board, capacity: puzzle.capacity, mystery: puzzle.mystery, meta, solutionLength: puzzle.solutionLength });
   }
   if (p === '/api/solo/finish' && m === 'POST') {
-    const s = await db.one('SELECT * FROM solo_sessions WHERE id = ? AND player_id = ?', String(body.sessionId), me.id);
-    if (!s || s.finished) return json(res, 404, { error: 'no_session' });
+    const sid = String(body.sessionId || '');
+    const s = sid && await store.get(`${P}solo/${sid}`);
+    if (!s || s.uid !== me.id || s.finished) return json(res, 404, { error: 'no_session' });
     const puzzle = generatePuzzle(s.seed, s.difficulty);
     const moves = Array.isArray(body.moves) ? body.moves.filter((x) => Array.isArray(x) && x.length === 2).slice(0, 2000) : [];
     const r = replay(puzzle.board, moves);
     if (!r.ok || !r.solved) {
-      await db.run('INSERT INTO suspicious (player_id, kind, detail, created_at) VALUES (?, ?, ?, ?)', me.id, 'bad_solo_replay', JSON.stringify({ kind: s.kind, at: r.at }), Date.now());
+      await store.add(`${P}suspicious`, { playerId: me.id, kind: 'bad_solo_replay', detail: JSON.stringify({ kind: s.kind, at: r.at }), createdAt: Date.now() });
       return json(res, 400, { error: 'invalid_solution' });
     }
-    const timeMs = Date.now() - s.started_at;
-    const meta = JSON.parse(s.meta || '{}');
-    await db.run('UPDATE solo_sessions SET finished = 1 WHERE id = ?', s.id);
-    await P.recordSolve(db, me.id, timeMs, s.difficulty);
-    const out = { ok: true, timeMs, moves: moves.length, xp: await P.addXp(db, me.id, s.kind === 'daily' ? 30 : 10) };
+    const timeMs = Date.now() - s.startedAt;
+    await store.set(`${P}solo/${sid}`, { finished: true }, true);
+    const out = { ok: true, timeMs, moves: moves.length, xp: await Pl.recordSoloSolve(store, me.id, timeMs, s.difficulty, s.kind === 'daily' ? 30 : 10) };
     if (s.kind === 'daily') {
-      await db.run('INSERT INTO daily_results VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING', meta.day, me.id, timeMs, moves.length, Date.now());
-      out.rank = Number((await db.one('SELECT COUNT(*) AS n FROM daily_results WHERE day = ? AND (time_ms < ? OR (time_ms = ? AND moves < ?))', meta.day, timeMs, timeMs, moves.length)).n) + 1;
+      await store.set(`${P}daily/${s.meta.day}_${me.id}`, { day: s.meta.day, uid: me.id, timeMs, moves: moves.length, createdAt: Date.now() });
+      const all = await store.query(`${P}daily`, { where: [['day', '==', s.meta.day]] });
+      out.rank = all.filter((d) => d.timeMs < timeMs || (d.timeMs === timeMs && d.moves < moves.length)).length + 1;
     }
     if (s.kind === 'endless') {
-      const level = (meta.level || 1) + 1, difficulty = endlessDifficulty(level);
+      const level = (s.meta.level || 1) + 1, difficulty = endlessDifficulty(level);
       const next = generatePuzzle(Math.floor(Math.random() * 2 ** 31), difficulty);
-      const id = randomUUID(), nm = { level, startedAt: meta.startedAt };
-      await db.run('INSERT INTO solo_sessions VALUES (?, ?, ?, ?, ?, ?, 0, ?)', id, me.id, 'endless', next.seed, difficulty, Date.now(), JSON.stringify(nm));
+      const id = randomUUID(), nm = { level, startedAt: s.meta.startedAt };
+      await store.set(`${P}solo/${id}`, { uid: me.id, kind: 'endless', seed: next.seed, difficulty, startedAt: Date.now(), finished: false, meta: nm });
       out.next = { sessionId: id, difficulty, board: next.board, capacity: next.capacity, mystery: next.mystery, meta: nm };
     }
     return json(res, 200, out);
   }
   if (p === '/api/solo/endless/stop' && m === 'POST') {
-    const s = await db.one(`SELECT * FROM solo_sessions WHERE id = ? AND player_id = ? AND kind = 'endless'`, String(body.sessionId), me.id);
-    if (!s) return json(res, 404, { error: 'no_session' });
-    const meta = JSON.parse(s.meta || '{}');
-    const levels = (meta.level || 1) - 1;
-    await db.run('UPDATE solo_sessions SET finished = 1 WHERE id = ?', s.id);
-    if (levels > 0) await db.run('INSERT INTO endless_scores (player_id, levels, time_ms, created_at) VALUES (?, ?, ?, ?)', me.id, levels, Date.now() - meta.startedAt, Date.now());
-    return json(res, 200, { levels, best: Number((await db.one('SELECT MAX(levels) AS b FROM endless_scores WHERE player_id = ?', me.id)).b) || 0 });
+    const sid = String(body.sessionId || '');
+    const s = sid && await store.get(`${P}solo/${sid}`);
+    if (!s || s.uid !== me.id || s.kind !== 'endless') return json(res, 404, { error: 'no_session' });
+    const levels = (s.meta.level || 1) - 1;
+    await store.set(`${P}solo/${sid}`, { finished: true }, true);
+    const best = Math.max(me.endlessBest || 0, levels);
+    if (levels > (me.endlessBest || 0)) await store.set(Pl.U(me.id), { endlessBest: levels }, true);
+    return json(res, 200, { levels, best });
   }
   if (p === '/api/daily' && m === 'GET') {
     const day = today();
-    const mine = await db.one('SELECT * FROM daily_results WHERE day = ? AND player_id = ?', day, me.id);
-    return json(res, 200, { day, difficulty: dailyDifficulty(day), done: !!mine, mine: mine || null,
-      players: Number((await db.one('SELECT COUNT(*) AS n FROM daily_results WHERE day = ?', day)).n) });
+    const mine = await store.get(`${P}daily/${day}_${me.id}`);
+    return json(res, 200, { day, difficulty: dailyDifficulty(day), done: !!mine, mine: mine || null, players: await store.count(`${P}daily`, { where: [['day', '==', day]] }) });
   }
   return json(res, 404, { error: 'not_found' });
 }

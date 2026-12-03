@@ -170,7 +170,7 @@ function onboarding() {
 }
 function signedIn(token, user) {
   S.token = token; S.user = user; store.set('token', token);
-  net.setToken(token); net.connect();
+  net.setToken(token); net.connect(user.id);
   if (!location.hash || location.hash === '#') go('/play', true); else render();
 }
 function renderGoogle(el, link = false) {
@@ -247,7 +247,7 @@ Object.assign(actions, {
   },
   tour: () => go('/tour'),
 });
-function online() { if (net.status !== 'online') { toast('You are offline — reconnecting…', { err: true }); net.connect(); return false; } return true; }
+function online() { if (net.status !== 'online') { toast('You are offline — reconnecting…', { err: true }); return false; } return true; }
 
 // ---------- join ----------
 routes.join = (prefill = '') => {
@@ -951,13 +951,18 @@ if (new URLSearchParams(location.search).has('debug')) window.__wsb = { S, net, 
 async function boot() {
   applySettings();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-  try { S.config = await net.api('/api/config'); } catch { S.config = null; }
+  try {
+    const t0 = Date.now();
+    S.config = await net.api('/api/config');
+    net.clockOffset = S.config.serverNow + (Date.now() - t0) / 2 - Date.now();
+    net.setFirebase(S.config.firebase);
+  } catch { S.config = null; }
   if (S.token) {
     net.setToken(S.token);
-    try { S.user = await net.api('/api/me'); net.connect(); }
+    try { S.user = await net.api('/api/me'); net.connect(S.user.id); }
     catch (e) {
       if (e.status === 401) { S.token = null; store.set('token', null); }
-      else { S.user = store.get('lastUser', null); if (S.user) net.connect(); }
+      else { S.user = store.get('lastUser', null); if (S.user) net.connect(S.user.id); }
     }
   }
   if (S.user) store.set('lastUser', S.user);

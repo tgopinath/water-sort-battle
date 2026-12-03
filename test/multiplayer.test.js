@@ -1,9 +1,8 @@
-// End-to-end tests against the real API handler + embedded Postgres (PGlite), using
-// polling clients exactly like the browser does.
+// End-to-end tests against the real API handler on the in-memory store, using clients that
+// act/beat like the browser and read events through the polling fallback.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-process.env.PGLITE_DIR = ''; // in-memory database for tests
-delete process.env.DATABASE_URL;
+process.env.WSB_STORE = 'memory';
 process.env.ADMIN_TOKEN = 'test-admin';
 const { startServer } = await import('../server/index.js');
 const { solve, compactSolution, applyPour } = await import('../shared/engine.js');
@@ -14,21 +13,22 @@ test.before(async () => {
   base = `http://localhost:${srv.port}`;
   await fetch(base + '/api/admin/config', { method: 'PUT', headers: { 'x-admin-token': 'test-admin' }, body: JSON.stringify({ countdownMs: 1000, graceMs: 1500, presenceMs: 1500 }) });
 });
-test.after(async () => { await srv.close(); await srv.db.close(); });
+test.after(async () => { await srv.close(); });
 
 async function guest(name) {
   return (await fetch(base + '/api/auth/guest', { method: 'POST', body: JSON.stringify({ username: name }) })).json();
 }
 function client(token) {
   const inbox = [], waiters = [], out = [];
-  let since = 0, alive = true, busy = false;
+  let since = 0, alive = true, busy = false, lastBeat = 0;
+  const H = { authorization: 'Bearer ' + token };
   const pump = async () => {
     if (!alive || busy) return;
     busy = true;
     try {
-      const msgs = out.splice(0);
-      const r = await fetch(base + '/api/rt', { method: 'POST', headers: { authorization: 'Bearer ' + token }, body: JSON.stringify({ since, msgs }) });
-      const d = await r.json();
+      if (out.length) await fetch(base + '/api/act', { method: 'POST', headers: H, body: JSON.stringify({ msgs: out.splice(0) }) });
+      if (Date.now() - lastBeat > 300) { lastBeat = Date.now(); await fetch(base + '/api/beat', { method: 'POST', headers: H, body: '{}' }); }
+      const d = await (await fetch(`${base}/api/events?since=${since}`, { headers: H })).json();
       since = d.cursor;
       for (const m of d.events) {
         const w = waiters.find((x) => x.pred(m));
@@ -36,7 +36,7 @@ function client(token) {
       }
     } finally { busy = false; }
   };
-  const iv = setInterval(pump, 80);
+  const iv = setInterval(pump, 60);
   return {
     inbox,
     send: (m) => { out.push(m); },
@@ -47,7 +47,7 @@ function client(token) {
       waiters.push(w);
       setTimeout(() => { if (waiters.includes(w)) reject(new Error('timeout waiting: ' + pred + ' inbox=' + JSON.stringify(inbox.map((m) => m.t)))); }, ms);
     }),
-    open: async () => { await pump(); },
+    open: async () => { since = Date.now() * 1000 - 1; await pump(); },
     close: () => { alive = false; clearInterval(iv); },
   };
 }
@@ -124,7 +124,8 @@ test('room: create, join, third rejected, same puzzle, progress, first finisher 
   const hist = await (await fetch(base + '/api/history', { headers: { authorization: 'Bearer ' + B.token } })).json();
   assert.equal(hist.length, 1);
   assert.equal(hist[0].result, 'loss');
-  assert.equal((await srv.db.one('SELECT COUNT(*) AS n FROM matches WHERE id = ?', fa.match.id)).n, 1, 'exactly one match record');
+  assert.ok(await srv.store.get('wsb_matches/' + fa.match.id), 'match record persisted');
+  assert.equal((await srv.store.query('wsb_history', { where: [['matchId', '==', fa.match.id]] })).length, 2, 'one history row per player');
 
   const back = await a.wait((m) => m.t === 'room.state' && m.room.status === 'waiting');
   assert.equal(back.room.members.length, 2);

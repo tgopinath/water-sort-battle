@@ -1,0 +1,8 @@
+    // ── WATER SORT BATTLE (begin) — all game data lives in wsb_* collections.
+    // Every write and every read except a player's own event inbox goes through the
+    // Vercel API (firebase-admin bypasses rules). Clients may only listen to their inbox.
+    match /wsb_inbox/{uid}/ev/{id} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+    // ── WATER SORT BATTLE (end)

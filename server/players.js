@@ -1,7 +1,8 @@
-// Users, profiles, statistics, rating (Elo) and progression. All functions take a db handle
-// (pool or transaction) so they compose inside the real-time transaction.
+// Users, profiles, statistics, rating (Elo) and progression on the document store.
+// Collections: wsb_users/{uid}, wsb_tokens/{sha256(token)} -> {uid}, wsb_names/{lowercase name} -> {uid}.
 import { randomBytes, createHash, randomUUID } from 'node:crypto';
 import { DIFF_BY_ID } from '../shared/engine.js';
+import { P as PRE } from './store.js';
 
 export const TIERS = [
   { name: 'Bronze', min: 0 }, { name: 'Silver', min: 1100 }, { name: 'Gold', min: 1250 },
@@ -14,77 +15,128 @@ const AVATARS = ['🐙', '🦊', '🐼', '🦄', '🐸', '🐧', '🦉', '🐳',
 const ADJ = ['Swift', 'Calm', 'Fizzy', 'Lucky', 'Clever', 'Bubbly', 'Misty', 'Brave', 'Sunny', 'Neon'];
 const NOUN = ['Pourer', 'Flask', 'Potion', 'Droplet', 'Wave', 'Tide', 'Splash', 'Ripple', 'Brook', 'Vial'];
 
+export const U = (id) => `${PRE}users/${id}`;
 export const hashToken = (t) => createHash('sha256').update(t).digest('hex');
 export const sanitizeName = (s) => String(s || '').normalize('NFKC').replace(/[^\p{L}\p{N}_ .-]/gu, '').trim().slice(0, 18);
+export const weekKey = (t = Date.now()) => { const d = new Date(t); const day = Math.floor(t / 86400000); return `${d.getUTCFullYear()}w${Math.floor((day + 3) / 7)}`; };
+export const monthKey = (t = Date.now()) => new Date(t).toISOString().slice(0, 7);
 
-export const byId = (db, id) => db.one('SELECT * FROM users WHERE id = ?', id);
-export const byName = (db, n) => db.one('SELECT * FROM users WHERE lower(username) = lower(?)', n);
+export const STATS0 = { totalMatches: 0, wins: 0, losses: 0, draws: 0, winStreak: 0, bestStreak: 0, bestTime: null, totalTime: 0,
+  timedCompletions: 0, puzzlesSolved: 0, highestLevel: -1, disconnects: 0 };
+
+export async function byId(db, id) { if (!id || String(id).startsWith('bot:')) return null; const u = await db.get(U(id)); return u ? { id, ...u } : null; }
+export async function byName(db, name) {
+  const n = await db.get(`${PRE}names/${sanitizeName(name).toLowerCase()}`);
+  return n ? byId(db, n.uid) : null;
+}
 export async function byToken(db, token) {
   if (!token || typeof token !== 'string' || token.length > 100) return null;
-  return db.one('SELECT * FROM users WHERE token_hash = ?', hashToken(token));
+  const t = await db.get(`${PRE}tokens/${hashToken(token)}`);
+  return t ? byId(db, t.uid) : null;
 }
 
-async function uniqueName(db, base) {
+async function claimName(db, base, uid) {
   let name = sanitizeName(base);
   if (name.length < 3) name = ADJ[Math.floor(Math.random() * ADJ.length)] + NOUN[Math.floor(Math.random() * NOUN.length)];
-  let candidate = name;
-  while (await byName(db, candidate)) candidate = `${name.slice(0, 14)}${Math.floor(Math.random() * 900 + 100)}`;
-  return candidate;
+  for (let i = 0; i < 20; i++) {
+    const candidate = i === 0 ? name : `${name.slice(0, 14)}${Math.floor(Math.random() * 900 + 100)}`;
+    const ok = await db.tx(async (t) => {
+      const ref = `${PRE}names/${candidate.toLowerCase()}`;
+      if (await t.get(ref)) return false;
+      t.set(ref, { uid });
+      return true;
+    });
+    if (ok) return candidate;
+  }
+  throw new Error('no_name');
 }
 
-export async function createGuest(db, username) {
+export async function rename(db, uid, oldName, wanted) {
+  const n = sanitizeName(wanted);
+  if (n.length < 3) return { error: 'name_too_short' };
+  return db.tx(async (t) => {
+    const ref = `${PRE}names/${n.toLowerCase()}`;
+    const cur = await t.get(ref);
+    if (cur && cur.uid !== uid) return { error: 'name_taken' };
+    const u = await t.get(U(uid));
+    if (oldName && oldName.toLowerCase() !== n.toLowerCase()) t.del(`${PRE}names/${oldName.toLowerCase()}`);
+    t.set(ref, { uid });
+    t.set(U(uid), { ...u, username: n, usernameLower: n.toLowerCase() });
+    return { ok: true };
+  });
+}
+
+export async function createGuest(db, username, extra = {}) {
   const id = randomUUID();
   const token = randomBytes(32).toString('base64url');
   const now = Date.now();
-  const name = await uniqueName(db, username);
-  await db.run(`INSERT INTO users (id, username, token_hash, avatar, created_at, last_seen, is_guest) VALUES (?, ?, ?, ?, ?, ?, 1)`,
-    id, name, hashToken(token), AVATARS[Math.floor(Math.random() * AVATARS.length)], now, now);
-  await db.run('INSERT INTO player_statistics (player_id) VALUES (?)', id);
-  return { token, user: await byId(db, id) };
+  const name = await claimName(db, username, id);
+  const user = { username: name, usernameLower: name.toLowerCase(), avatar: AVATARS[Math.floor(Math.random() * AVATARS.length)],
+    country: null, showCountry: true, level: 1, xp: 0, rating: 1000, isGuest: true, banned: false, banReason: null,
+    createdAt: now, lastSeen: now, stats: { ...STATS0 }, bestWin: {}, endlessBest: 0, ...extra };
+  await db.set(U(id), user);
+  await db.set(`${PRE}tokens/${hashToken(token)}`, { uid: id });
+  return { token, user: { id, ...user } };
+}
+export async function issueToken(db, uid) {
+  const token = randomBytes(32).toString('base64url');
+  await db.set(`${PRE}tokens/${hashToken(token)}`, { uid });
+  return token;
 }
 
 export async function touch(db, id) {
   const now = Date.now();
-  await db.run('UPDATE users SET last_seen = ? WHERE id = ?', now, id);
-  await db.run('INSERT INTO activity (day, player_id) VALUES (?, ?) ON CONFLICT DO NOTHING', new Date(now).toISOString().slice(0, 10), id);
+  await db.batch([
+    { path: U(id), data: { lastSeen: now }, merge: true },
+    { path: `${PRE}activity/${new Date(now).toISOString().slice(0, 10)}_${id}`, data: { day: new Date(now).toISOString().slice(0, 10), uid: id } },
+  ]);
 }
 
-export async function stats(db, id) {
-  const s = (await db.one('SELECT * FROM player_statistics WHERE player_id = ?', id)) || {};
-  const total = s.total_matches || 0;
+export function stats(u) {
+  const s = { ...STATS0, ...(u.stats || {}) };
   return {
-    totalMatches: total, wins: s.wins || 0, losses: s.losses || 0, draws: s.draws || 0,
-    winRate: total ? Math.round(((s.wins || 0) / total) * 100) : 0,
-    winStreak: s.win_streak || 0, bestStreak: s.best_streak || 0, bestTime: s.best_time ?? null,
-    avgTime: s.timed_completions ? Math.round(s.total_time / s.timed_completions) : null,
-    puzzlesSolved: s.puzzles_solved || 0,
-    highestDifficulty: s.highest_level >= 0 ? Object.values(DIFF_BY_ID).find((d) => d.index === s.highest_level)?.name : null,
-    disconnects: s.disconnects || 0,
+    totalMatches: s.totalMatches, wins: s.wins, losses: s.losses, draws: s.draws,
+    winRate: s.totalMatches ? Math.round((s.wins / s.totalMatches) * 100) : 0,
+    winStreak: s.winStreak, bestStreak: s.bestStreak, bestTime: s.bestTime,
+    avgTime: s.timedCompletions ? Math.round(s.totalTime / s.timedCompletions) : null,
+    puzzlesSolved: s.puzzlesSolved,
+    highestDifficulty: s.highestLevel >= 0 ? Object.values(DIFF_BY_ID).find((d) => d.index === s.highestLevel)?.name : null,
+    disconnects: s.disconnects,
   };
 }
-
-export async function publicProfile(db, u, { withStats = true, online } = {}) {
+export function publicProfile(u, { withStats = true, online } = {}) {
   if (!u) return null;
   const p = { id: u.id, username: u.username, avatar: u.avatar, level: u.level, xp: u.xp, rating: u.rating, tier: tierFor(u.rating),
-    country: u.show_country ? u.country : null, isGuest: !!u.is_guest };
+    country: u.showCountry ? u.country : null, isGuest: !!u.isGuest };
   if (online !== undefined) p.online = online;
-  if (withStats) p.stats = await stats(db, u.id);
+  if (withStats) p.stats = stats(u);
   return p;
 }
 
-export async function addXp(db, id, amount) {
-  const u = await byId(db, id);
-  const xp = u.xp + amount, level = levelForXp(xp);
-  await db.run('UPDATE users SET xp = ?, level = ? WHERE id = ?', xp, level, id);
-  return { level, leveledUp: level > u.level, xp };
+/** Pure helpers that mutate a user object (used inside transactions). */
+export function applyXp(u, amount) {
+  const before = u.level;
+  u.xp = (u.xp || 0) + amount; u.level = levelForXp(u.xp);
+  return { level: u.level, leveledUp: u.level > before, xp: u.xp };
+}
+export function applySolve(u, timeMs, difficulty) {
+  const s = (u.stats = { ...STATS0, ...(u.stats || {}) });
+  const d = DIFF_BY_ID[difficulty];
+  s.puzzlesSolved++;
+  if (s.bestTime == null || timeMs < s.bestTime) s.bestTime = timeMs;
+  s.totalTime += timeMs; s.timedCompletions++;
+  s.highestLevel = Math.max(s.highestLevel, d ? d.index : -1);
 }
 
-export async function recordSolve(db, id, timeMs, difficulty) {
-  const d = DIFF_BY_ID[difficulty];
-  await db.run(`UPDATE player_statistics SET puzzles_solved = puzzles_solved + 1,
-      best_time = CASE WHEN best_time IS NULL OR ? < best_time THEN ? ELSE best_time END,
-      total_time = total_time + ?, timed_completions = timed_completions + 1,
-      highest_level = GREATEST(highest_level, ?) WHERE player_id = ?`, timeMs, timeMs, timeMs, d ? d.index : -1, id);
+/** Records a solo completion (practice/daily/endless) in one transaction. */
+export async function recordSoloSolve(db, uid, timeMs, difficulty, xp) {
+  return db.tx(async (t) => {
+    const u = await t.get(U(uid));
+    applySolve(u, timeMs, difficulty);
+    const r = applyXp(u, xp);
+    t.set(U(uid), u);
+    return r;
+  });
 }
 
 export function eloDelta(ra, rb, score, difficulty, k = 32) {
