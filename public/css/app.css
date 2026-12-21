@@ -4,7 +4,7 @@
   --ok: #3ee08f; --warn: #ffd23f; --bad: #ff5c6c; --gold: #ffcc4d;
   --radius: 18px; --shadow: 0 10px 30px rgba(0,0,0,0.35);
   --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px);
-  --font: 'Fredoka', 'Nunito', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font: "BT Emoji", 'Fredoka', 'Nunito', system-ui, -apple-system, 'Segoe UI', sans-serif;
   color-scheme: dark;
 }
 :root[data-theme="light"] {
@@ -14,7 +14,7 @@
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; height: 100%; overscroll-behavior: none; }
 body {
-  font-family: var(--font); color: var(--text); background: var(--bg);
+  font-family: "BT Emoji", var(--font); color: var(--text); background: var(--bg);
   background-image: radial-gradient(1200px 600px at 50% -10%, var(--bg3), transparent 70%), radial-gradient(800px 500px at 100% 100%, #3a1450aa, transparent 70%);
   background-attachment: fixed; -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none;
 }
@@ -112,8 +112,8 @@ h3 { margin: 0 0 8px; font-size: 16px; }
 .field label { font-size: 13px; color: var(--muted); }
 .input { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; min-height: 50px; outline: none; width: 100%; }
 .input:focus { border-color: var(--accent2); }
-.code-input { font-size: 30px !important; letter-spacing: 10px; text-transform: uppercase; text-align: center; font-weight: 700; font-family: ui-monospace, monospace; }
-.roomcode { font-family: ui-monospace, monospace; font-size: 40px; letter-spacing: 8px; font-weight: 800; text-align: center; padding: 14px; border-radius: 18px; background: rgba(0,0,0,.25); border: 2px dashed var(--line); }
+.code-input { font-size: 30px !important; letter-spacing: 10px; text-transform: uppercase; text-align: center; font-weight: 700; font-family: "BT Emoji", ui-monospace, monospace; }
+.roomcode { font-family: "BT Emoji", ui-monospace, monospace; font-size: 40px; letter-spacing: 8px; font-weight: 800; text-align: center; padding: 14px; border-radius: 18px; background: rgba(0,0,0,.25); border: 2px dashed var(--line); }
 .switch { display: flex; align-items: center; justify-content: space-between; padding: 12px 2px; min-height: 52px; border-bottom: 1px solid var(--line); gap: 12px; }
 .switch:last-child { border-bottom: 0; }
 .toggle { appearance: none; width: 50px; height: 30px; border-radius: 999px; background: var(--card2); position: relative; cursor: pointer; transition: background .2s; flex: none; }
@@ -133,9 +133,9 @@ input[type=range] { accent-color: var(--accent); width: 140px; }
 .pbar { height: 8px; border-radius: 99px; background: var(--card2); overflow: hidden; margin-top: 4px; }
 .pbar i { display: block; height: 100%; width: 0; border-radius: 99px; background: linear-gradient(90deg, #3ee08f, #a7e663); transition: width .4s cubic-bezier(.2,.8,.2,1); }
 .pcard.right .pbar i { background: linear-gradient(90deg, #ff8c42, #ff5fa2); margin-left: auto; }
-.timer { font-family: ui-monospace, monospace; font-size: 18px; font-weight: 700; padding: 6px 12px; border-radius: 12px; background: rgba(0,0,0,.25); text-align: center; min-width: 76px; }
+.timer { font-family: "BT Emoji", ui-monospace, monospace; font-size: 18px; font-weight: 700; padding: 6px 12px; border-radius: 12px; background: rgba(0,0,0,.25); text-align: center; min-width: 76px; }
 .timer.warn { color: var(--bad); animation: pulse 1s infinite; }
-.timer small { display: block; font-size: 10px; color: var(--muted); font-family: var(--font); font-weight: 500; }
+.timer small { display: block; font-size: 10px; color: var(--muted); font-family: "BT Emoji", var(--font); font-weight: 500; }
 .mbody { flex: 1; display: flex; min-height: 0; gap: 12px; padding: 0 12px; }
 .mine, .theirs { position: relative; display: flex; flex-direction: column; min-width: 0; }
 .mine { flex: 1.6; }

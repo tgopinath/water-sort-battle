@@ -409,10 +409,10 @@ export class BoardView {
         ctx.fill();
         if (k === n - 1) { ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(minX - 4, y - 0.5, maxX - minX + 8, 2); }
         if (hidden && Math.abs(b.angle) < 0.05) {
-          ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.font = `700 ${W * 0.38}px system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.font = `700 ${W * 0.38}px "BT Emoji", system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
           ctx.fillText('?', b.mx, (y + prevY) / 2);
         } else if (this.settings.symbols && !frosted && Math.abs(b.angle) < 0.05 && L.a > 0.6) {
-          ctx.fillStyle = 'rgba(0,0,0,0.38)'; ctx.font = `${W * 0.32}px system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillStyle = 'rgba(0,0,0,0.38)'; ctx.font = `${W * 0.32}px "BT Emoji", system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
           ctx.fillText(COLORS[L.c].sym, b.mx, (y + prevY) / 2);
         }
         prevY = y;
