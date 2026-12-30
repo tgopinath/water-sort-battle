@@ -446,7 +446,8 @@ export class BoardView {
     ctx.save();
     ctx.lineWidth = Math.max(1.4, W * 0.05); ctx.lineJoin = 'round';
     const gs = ctx.createLinearGradient(ox - W / 2 * ca, oy - W / 2 * sa, ox + W / 2 * ca, oy + W / 2 * sa);
-    gs.addColorStop(0, 'rgba(235,245,255,0.85)'); gs.addColorStop(0.5, 'rgba(200,220,255,0.35)'); gs.addColorStop(1, 'rgba(235,245,255,0.7)');
+    const light = document.documentElement.dataset.theme === 'light'; // white glass disappears on a pale background
+    gs.addColorStop(0, light ? 'rgba(92,84,168,0.8)' : 'rgba(235,245,255,0.85)'); gs.addColorStop(0.5, light ? 'rgba(120,112,190,0.45)' : 'rgba(200,220,255,0.35)'); gs.addColorStop(1, light ? 'rgba(92,84,168,0.7)' : 'rgba(235,245,255,0.7)');
     ctx.strokeStyle = gs; this.pathPoly(outer); ctx.stroke();
     ctx.translate(ox, oy); ctx.rotate(b.angle);
     const hl = ctx.createLinearGradient(-w * 0.42, 0, -w * 0.18, 0);

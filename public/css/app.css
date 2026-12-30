@@ -253,3 +253,5 @@ input[type=range] { accent-color: var(--accent); width: 140px; }
 @keyframes beat { 50% { transform: scale(1.07); } }
 @media (min-width: 900px) { .jhero { height: 320px; } .jtext b { font-size: 32px; } }
 @media (max-height: 520px) and (orientation: landscape) { .mstats { display: none; } .mfoot .btn { min-height: 44px; } }
+:root[data-theme="light"] .timer { background: #fff; }
+:root[data-theme="light"] .appbar .logo { background: linear-gradient(90deg, #d11f72, #7a3cf0, #0f7fc4); -webkit-background-clip: text; background-clip: text; }
