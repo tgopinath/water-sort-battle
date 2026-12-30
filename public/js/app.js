@@ -1095,6 +1095,8 @@ if (new URLSearchParams(location.search).has('debug')) window.__wsb = { S, net, 
 async function boot() {
   applySettings();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if (S.token) net.setToken(S.token);
+  const mine = S.token ? net.api('/api/me') : null; mine?.catch(() => {}); // asked for together with the settings, so start-up waits once
   try {
     const t0 = Date.now();
     S.config = await net.api('/api/config');
@@ -1102,8 +1104,7 @@ async function boot() {
     net.setFirebase(S.config.firebase);
   } catch { S.config = null; }
   if (S.token) {
-    net.setToken(S.token);
-    try { S.user = await net.api('/api/me'); net.connect(S.user.id); journey.use(S.user.id, S.user.journey); }
+    try { S.user = await mine; net.connect(S.user.id); journey.use(S.user.id, S.user.journey); }
     catch (e) {
       if (e.status === 401) { S.token = null; store.set('token', null); }
       else { S.user = store.get('lastUser', null); if (S.user) { net.connect(S.user.id); journey.use(S.user.id); } }
