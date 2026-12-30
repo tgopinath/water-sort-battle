@@ -16,6 +16,7 @@ export const net = {
   emit(type, msg) { for (const fn of listeners.get(type) || []) fn(msg); for (const fn of listeners.get('*') || []) fn(msg); },
   serverNow: () => Date.now() + net.clockOffset,
   setToken(t) { token = t; },
+  hasToken: () => !!token,
   setFirebase(cfg) { fbConfig = cfg; },
   setFast(v) { const was = net.fast; net.fast = !!v; if (v && !was && wantOpen) beat(); },
   async connect(userId) {

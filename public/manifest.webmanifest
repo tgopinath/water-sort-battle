@@ -1,10 +1,10 @@
 {
-  "name": "Water Sort Battle",
-  "short_name": "Sort Battle",
+  "name": "Colour Pour Challenge",
+  "short_name": "Colour Pour",
   "start_url": "/",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#120c2b",
   "theme_color": "#120c2b",
-  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+  "icons": [{ "src": "/img/icon-192.png", "sizes": "192x192", "type": "image/png" }, { "src": "/img/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }, { "src": "/img/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }]
 }

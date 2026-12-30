@@ -1,5 +1,5 @@
 {
-  "buildCommand": "mkdir -p public/shared && cp shared/engine.js public/shared/engine.js",
+  "buildCommand": "mkdir -p public/shared && cp shared/*.js public/shared/",
   "outputDirectory": "public",
   "functions": {
     "api/index.js": {
@@ -17,7 +17,7 @@
       "destination": "/admin.html"
     },
     {
-      "source": "/((?!api/|css/|js/|shared/|sounds/|sw.js|manifest.webmanifest|icon.svg|admin.html).*)",
+      "source": "/((?!api/|css/|js/|img/|bt-emoji/|shared/|sounds/|sw.js|manifest.webmanifest|admin.html).*)",
       "destination": "/index.html"
     }
   ],

@@ -11,6 +11,7 @@
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "test": "node --test test/*.test.js",
+    "levels": "node scripts/make-levels.mjs",
     "rules:deploy": "node scripts/deploy-rules.mjs"
   },
   "dependencies": {

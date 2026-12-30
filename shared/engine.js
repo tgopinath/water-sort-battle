@@ -1,4 +1,4 @@
-// Water Sort Battle — shared puzzle engine.
+// Colour Pour Challenge — shared puzzle engine.
 // Pure functions, no DOM / Node APIs, so the exact same rules run on the
 // authoritative server, in the browser, and in the bots.
 // A board is an array of bottles; a bottle is an array of color ids, bottom -> top.
@@ -159,7 +159,7 @@ const keyOf = (board) => board.map((b) => b.join(',')).sort().join('|');
  * Depth-first solver with canonical state hashing and symmetry pruning.
  * Returns an array of [from, to] moves, or null if unsolvable / node budget hit.
  */
-export function solve(board, { cap = CAPACITY, maxNodes = 250000 } = {}) {
+export function solve(board, { cap = CAPACITY, maxNodes = 250000, info = null } = {}) {
   if (isSolved(board, cap)) return [];
   const seen = new Set();
   const path = [];
@@ -217,7 +217,67 @@ export function solve(board, { cap = CAPACITY, maxNodes = 250000 } = {}) {
 
   // Iterative deepening isn't needed; plain DFS on a closed set terminates.
   const ok = dfs(board);
+  if (info) info.aborted = aborted; // null + not aborted = proven unsolvable
   return ok ? path.slice() : null;
+}
+
+/** Lower bound on moves left: every colour boundary, plus every extra bottle a colour sits at the bottom of. */
+function movesLeft(board) {
+  let h = 0; const base = new Map();
+  for (const x of board) {
+    if (!x.length) continue;
+    base.set(x[0], (base.get(x[0]) || 0) + 1);
+    for (let i = 1; i < x.length; i++) if (x[i] !== x[i - 1]) h++;
+  }
+  for (const v of base.values()) h += v - 1;
+  return h;
+}
+
+/** Beam search for a short solution shorter than `limit` moves, or null if the beam finds none. */
+export function shortSolution(board, { cap = CAPACITY, width = 150, limit = 200 } = {}) {
+  if (isSolved(board, cap)) return [];
+  const path = (n) => { const out = []; for (; n.up; n = n.up) out.push(n.move); return out.reverse(); };
+  let layer = [{ b: board, up: null, move: null, h: 0 }];
+  const seen = new Set([keyOf(board)]);
+  for (let depth = 1; depth < limit && layer.length; depth++) {
+    const next = [];
+    for (const n of layer) for (let f = 0; f < n.b.length; f++) {
+      const src = n.b[f];
+      if (!src.length || isBottleComplete(src, cap)) continue;
+      const uniform = topGroup(src).count === src.length;
+      let usedEmpty = false;
+      for (let t = 0; t < n.b.length; t++) {
+        if (!n.b[t].length) { if (uniform || usedEmpty) continue; usedEmpty = true; }
+        const r = applyPour(n.b, f, t, cap);
+        if (!r) continue;
+        const k = keyOf(r.board);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        const node = { b: r.board, up: n, move: [f, t], h: movesLeft(r.board) };
+        if (isSolved(r.board, cap)) return path(node);
+        next.push(node);
+      }
+    }
+    next.sort((x, y) => x.h - y.h);
+    layer = next.slice(0, width);
+  }
+  return null;
+}
+
+/** Hint: { plan: [[from, to], ...] } to a win, { dead: true } if the board can't be solved, or {} if unsure. */
+export function hintFor(board, cap = CAPACITY) {
+  const short = shortSolution(board, { cap, width: 80 });
+  if (short) return { plan: short };
+  const info = {};
+  const s = solve(board, { cap, maxNodes: 60000, info });
+  return s ? { plan: compactSolution(board, s, cap) } : info.aborted ? {} : { dead: true };
+}
+
+/** True when only a handful of positions are left to reach and none of them is a win. */
+export function isStuck(board, cap = CAPACITY) {
+  if (isSolved(board, cap)) return false;
+  const info = {};
+  return !solve(board, { cap, maxNodes: 150, info }) && !info.aborted;
 }
 
 /** Remove trivially redundant pairs (a->b then b->a with the same amount) from a solution. */

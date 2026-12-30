@@ -439,6 +439,21 @@ function makeHub(store, t, presenceCache, cfg) {
     reply({ ok: true, board: p.board, moves: p.moves, undosLeft: p.undosLeft });
     broadcastProgress(match, p);
   }
+  /** Back to the starting bottles. The clock and the move count keep running, so it is never an advantage. */
+  async function handleRestart(uid, { matchId, seq }) {
+    const match = await myMatch(uid, matchId);
+    if (!match) return;
+    await startIfDue(match);
+    const p = match.players.find((x) => x.id === uid);
+    const reply = (m) => send(uid, { t: 'match.ack', matchId: match.id, seq, undo: true, ...m });
+    seq = Number(seq);
+    if (!Number.isInteger(seq) || seq <= p.lastSeq) return reply({ ok: true, duplicate: true, board: p.board, moves: p.moves, undosLeft: p.undosLeft });
+    p.lastSeq = seq;
+    if (match.status !== 'playing' || p.finishedAt || p.out) return reply({ ok: false, reason: 'restart_unavailable', board: p.board, moves: p.moves, undosLeft: p.undosLeft });
+    p.board = cloneBoard(match.puzzle.board); p.history = []; p.moveLog.push(['restart']);
+    reply({ ok: true, restart: true, board: p.board, moves: p.moves, undosLeft: p.undosLeft });
+    broadcastProgress(match, p);
+  }
   async function handleChat(uid, { matchId, msgId }) {
     const match = await myMatch(uid, matchId);
     if (!match) return;
@@ -800,6 +815,7 @@ function makeHub(store, t, presenceCache, cfg) {
       case 'bot.start': return botMatch(uid, msg);
       case 'match.move': return handleMove(uid, msg);
       case 'match.undo': return handleUndo(uid, msg);
+      case 'match.restart': return handleRestart(uid, msg);
       case 'match.chat': return handleChat(uid, msg);
       case 'match.forfeit': return handleForfeit(uid, msg);
       case 'match.rematch': return handleRematch(uid, msg);
@@ -814,7 +830,7 @@ function makeHub(store, t, presenceCache, cfg) {
     }
   }
   /** Match messages only lock the match document; everything else uses the lobby. */
-  const isMatchOnly = (msg) => ['match.move', 'match.undo', 'match.chat'].includes(msg?.t) && msg.matchId;
+  const isMatchOnly = (msg) => ['match.move', 'match.undo', 'match.restart', 'match.chat'].includes(msg?.t) && msg.matchId;
 
   // ---------- admin ----------
   async function adminSnapshot() {

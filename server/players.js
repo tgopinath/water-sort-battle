@@ -3,6 +3,7 @@
 import { randomBytes, createHash, randomUUID } from 'node:crypto';
 import { DIFF_BY_ID } from '../shared/engine.js';
 import { P as PRE } from './store.js';
+import { starsFor, totalStars, getLevel } from '../shared/levels.js';
 
 export const TIERS = [
   { name: 'Bronze', min: 0 }, { name: 'Silver', min: 1100 }, { name: 'Gold', min: 1250 },
@@ -109,7 +110,7 @@ export function publicProfile(u, { withStats = true, online } = {}) {
   const p = { id: u.id, username: u.username, avatar: u.avatar, level: u.level, xp: u.xp, rating: u.rating, tier: tierFor(u.rating),
     country: u.showCountry ? u.country : null, isGuest: !!u.isGuest };
   if (online !== undefined) p.online = online;
-  if (withStats) p.stats = stats(u);
+  if (withStats) { p.stats = stats(u); p.journeyStars = u.journeyStars || 0; }
   return p;
 }
 
@@ -136,6 +137,23 @@ export async function recordSoloSolve(db, uid, timeMs, difficulty, xp) {
     const r = applyXp(u, xp);
     t.set(U(uid), u);
     return r;
+  });
+}
+
+/** Keeps the best stars per Journey level; XP is paid for each newly earned star. */
+export async function recordJourney(db, uid, level, moves, hints) {
+  const stars = starsFor(getLevel(level).par, moves, hints);
+  return db.tx(async (t) => {
+    const u = await t.get(U(uid));
+    const journey = { ...(u.journey || {}) }, before = journey[level] || 0, gained = Math.max(0, stars - before);
+    let xp = null;
+    if (gained) {
+      journey[level] = stars; u.journey = journey; u.journeyStars = totalStars(journey);
+      if (!before) { u.stats = { ...STATS0, ...(u.stats || {}) }; u.stats.puzzlesSolved++; }
+      xp = applyXp(u, gained * 5);
+      t.set(U(uid), u);
+    }
+    return { ok: true, stars, best: Math.max(stars, before), journey, journeyStars: u.journeyStars || 0, xp };
   });
 }
 

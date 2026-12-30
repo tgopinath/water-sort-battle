@@ -1,11 +1,13 @@
-// Water Sort Battle — app shell, screens and game controllers.
+// Colour Pour Challenge — app shell, screens and game controllers.
 import { net } from './net.js';
 import { sound } from './sound.js';
 import { BoardView } from './board.js';
 import { confetti } from './fx.js';
 import { t, setLang, LANGS } from './i18n.js';
+import { journey, account } from './journey.js';
+import { getLevel, LEVEL_COUNT, WORLDS, WORLD_SIZE, worldOf, starGoals, starsFor } from '/shared/levels.js';
 import {
-  applyPour, isSolved, completedIndices, progressPercent, generatePuzzle, DIFFICULTIES, DIFF_BY_ID, cloneBoard, MODES, colorCount,
+  applyPour, isSolved, completedIndices, progressPercent, generatePuzzle, DIFFICULTIES, DIFF_BY_ID, cloneBoard, MODES, colorCount, hintFor, isStuck,
 } from '/shared/engine.js';
 
 // ---------- state ----------
@@ -21,6 +23,8 @@ const S = {
   room: null, tour: null, match: null, mm: null, game: null, friends: null, lbScope: 'global', lbDiff: 'normal',
 };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const art = (n, cls = '') => `<img class="art ${cls}" src="/img/${n}.webp" alt="" draggable="false">`;
+const starRow = (n, cls = '') => `<span class="stars ${cls}" aria-label="${n} of 3 stars">${[1, 2, 3].map((k) => art('star', k <= n ? '' : 'off')).join('')}</span>`;
 const fmtTime = (ms) => { if (ms == null) return '—'; const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 const flagOf = (cc) => cc ? String.fromCodePoint(...[...cc].map((c) => 127397 + c.charCodeAt(0))) : '';
 const COUNTRIES = 'AR AU BD BR CA CN DE EG ES FR GB ID IN IT JP KE KR LK MX MY NG NL NP NZ PH PK PL RU SA SE SG TH TR UA US VN ZA'.split(' ');
@@ -75,7 +79,7 @@ function pickDifficulty({ title = t('difficulty'), modes = false, bots = false, 
       const el = overlay(`<div class="sheet stack">
         <h3>${esc(title)}</h3>
         <div class="diffgrid">${autoOption ? `<button data-d="auto" class="${diff === 'auto' ? 'on' : ''}"><b>Auto</b><span>by rating</span></button>` : ''}
-          ${diffs.map((d) => `<button data-d="${d.id}" class="${d.id === diff ? 'on' : ''}"><b>${d.name}</b><span>${d.colors} colors · ${d.colors + d.empty} bottles${d.mystery ? ' · ❓' : ''}</span></button>`).join('')}</div>
+          ${diffs.map((d) => `<button data-d="${d.id}" class="${d.id === diff ? 'on' : ''}"><b>${d.name}</b><span>${d.colors} colours · ${d.colors + d.empty} bottles${d.mystery ? ' · ❓' : ''}</span></button>`).join('')}</div>
         ${modes ? `<div class="field"><label>${t('mode')}</label><div class="seg">${Object.entries(MODES).map(([k, v]) => `<button data-m="${k}" class="${k === mode ? 'on' : ''}">${v}</button>`).join('')}</div>
           <div class="small muted">${modeHelp(mode)}</div></div>` : ''}
         ${bots ? `<div class="field"><label>AI opponent</label><div class="seg">${Object.entries(S.config?.bots || {}).map(([k, v]) => `<button data-b="${k}" class="${k === bot ? 'on' : ''}">🤖 ${v}</button>`).join('')}</div></div>` : ''}
@@ -124,7 +128,7 @@ function go(path, replace = false) {
 window.addEventListener('hashchange', () => render());
 function current() { return (location.hash.slice(1) || '/play').split('/').filter(Boolean); }
 function render() {
-  if (!S.token || !S.user) return onboarding();
+  if (!S.user) return onboarding();
   const [r, ...rest] = current();
   net.setFast(['match', 'room', 'mm', 'tour', 'join'].includes(r) || !!S.room || !!S.tour || !!S.mm);
   if (S.game?.online && !S.game.ended && r !== 'match') { // Android back during a live match -> confirm instead of silently leaving
@@ -149,30 +153,42 @@ const actions = {
 // ---------- onboarding ----------
 function onboarding() {
   document.body.classList.add('hide-tabs');
-  $app.innerHTML = `<main><div class="stack" style="max-width:420px;margin:8vh auto 0;text-align:center">
-    <img src="/icon.svg" width="96" height="96" alt="" style="margin:0 auto;border-radius:24px;box-shadow:var(--shadow)">
-    <h1 style="font-size:34px;margin:8px 0 0" class="logo">Water Sort Battle</h1>
-    <p class="muted">Same puzzle. Two players. First to sort every bottle wins.</p>
+  $app.innerHTML = `<main><div class="stack" style="max-width:420px;margin:calc(16px + var(--safe-top)) auto 0;text-align:center">
+    <img class="heroimg" src="/img/hero.webp" width="1152" height="645" alt="">
+    <h1 style="font-size:34px;margin:4px 0 0" class="logo">Colour Pour Challenge</h1>
+    <p class="muted" style="margin:0">Pour, sort and race. 120 levels on your own, or the same puzzle against a friend.</p>
     <div class="field" style="text-align:left"><label for="nm">Choose a player name</label>
       <input id="nm" class="input" maxlength="18" placeholder="e.g. FizzyPotion" autocomplete="nickname"></div>
-    <button class="btn primary block" id="guest">Play as Guest</button>
+    <button class="btn primary block" id="guest">Play</button>
     <div id="gbtn" style="display:flex;justify-content:center"></div>
-    <p class="small muted">Guest progress is saved on this device. Link Google later from your profile to keep it across devices.</p>
+    <p class="small muted" style="margin:0">Free, no sign-up. Your progress is saved on this device.</p>
   </div></main>`;
   document.getElementById('guest').onclick = async () => {
     sound.unlock();
     try {
       const r = await net.api('/api/auth/guest', { method: 'POST', body: { username: document.getElementById('nm').value } });
       signedIn(r.token, r.user);
-    } catch { toast('Could not reach the server. Practice still works offline.', { err: true }); }
+    } catch { // no connection: start on this device, get an account later
+      S.user = { id: 'local', local: true, username: document.getElementById('nm').value.trim() || 'Player', avatar: '🙂', level: 1, xp: 0, rating: 1000, tier: 'Bronze', isGuest: true, stats: {} };
+      store.set('lastUser', S.user); journey.use('local'); go('/play', true); toast('You are offline. Journey and Practice work; racing starts once you are back online.');
+    }
   };
   renderGoogle(document.getElementById('gbtn'));
 }
 function signedIn(token, user) {
-  S.token = token; S.user = user; store.set('token', token);
-  net.setToken(token); net.connect(user.id);
+  const carry = S.user?.local ? 'local' : null;
+  S.token = token; S.user = user; store.set('token', token); store.set('lastUser', user);
+  net.setToken(token); net.connect(user.id); journey.use(user.id, user.journey, carry); account.start();
   if (!location.hash || location.hash === '#') go('/play', true); else render();
 }
+/** An offline player gets a real guest account as soon as the server answers. */
+let upgrading = false;
+async function upgradeLocal() {
+  if (!S.user?.local || upgrading || S.game) return;
+  upgrading = true;
+  try { const r = await net.api('/api/auth/guest', { method: 'POST', body: { username: S.user.username } }); signedIn(r.token, r.user); } catch {} finally { upgrading = false; }
+}
+window.addEventListener('online', upgradeLocal);
 function renderGoogle(el, link = false) {
   const id = S.config?.googleClientId;
   if (!id || !el) return;
@@ -191,8 +207,8 @@ function renderGoogle(el, link = false) {
 
 // ---------- home ----------
 routes.play = async () => {
-  const u = S.user, st = u.stats || {};
-  shell(`<span class="logo">Water Sort Battle</span>`, `
+  const u = S.user, st = u.stats || {}, jn = journey.cleared();
+  shell(`<span class="logo">Colour Pour Challenge</span>`, `
     <div class="card row" style="margin-top:6px">
       ${avatar(u, true)}
       <div class="grow"><div style="font-size:18px;font-weight:600">${esc(u.username)} ${u.country ? flagOf(u.country) : ''}</div>
@@ -202,24 +218,30 @@ routes.play = async () => {
     </div>
     ${S.room ? `<button class="btn violet block" style="margin-top:12px" data-a="toroom">↩ Back to room ${S.room.code}</button>` : ''}
     ${S.tour ? `<button class="btn violet block" style="margin-top:12px" data-a="totour">↩ Back to tournament ${S.tour.code}</button>` : ''}
-    <div class="grid2 home-grid" style="margin-top:14px">
-      <button class="tile hero" data-a="quick"><span class="ic">⚡</span><div><b style="font-size:22px">${t('quick')}</b><br><span>${t('quickSub')}</span></div></button>
-      <button class="tile" data-a="friendsRoom"><span class="ic">🎟️</span><div><b>${t('withFriends')}</b><br><span>${t('withFriendsSub')}</span></div></button>
-      <button class="tile" data-a="joinRoom"><span class="ic">🔑</span><div><b>${t('join')}</b><br><span>${t('joinSub')}</span></div></button>
-      <button class="tile" data-a="daily"><span class="ic">📅</span><div><b>${t('daily')}</b><br><span id="dailySub">${t('dailySub')}</span></div></button>
-      <button class="tile" data-a="practice"><span class="ic">🧪</span><div><b>${t('practice')}</b><br><span>${t('practiceSub')}</span></div></button>
-      <button class="tile" data-a="bot"><span class="ic">🤖</span><div><b>${t('bots')}</b><br><span>${t('botsSub')}</span></div></button>
-      <button class="tile" data-a="endless"><span class="ic">♾️</span><div><b>${t('endless')}</b><br><span>${t('endlessSub')}</span></div></button>
-      <button class="tile" data-a="tour"><span class="ic">🏟️</span><div><b>${t('tour')}</b><br><span>${t('tourSub')}</span></div></button>
-      <button class="tile" data-a="history"><span class="ic">📜</span><div><b>Match History</b><br><span>Your last 50 games</span></div></button>
+    <button class="jhero" data-a="journeyPlay" style="margin-top:14px">
+      <img src="/img/hero.webp" alt="" draggable="false">
+      <span class="jtext"><b>${t('journey')}</b><span>${jn > 0 ? `Level ${journey.next()} · ${WORLDS[worldOf(journey.next())].name}` : `${LEVEL_COUNT} levels · ${WORLDS.length} worlds`}</span></span>
+      <span class="jgo">${jn > 0 ? t('continue') : t('play')}</span>
+    </button>
+    <div class="grid2 home-grid" style="margin-top:12px">
+      <button class="tile quick" data-a="quick">${art('quick')}<div><b>${t('quick')}</b><br><span>${t('quickSub')}</span></div></button>
+      <button class="tile" data-a="journeyMap">${art('journey')}<div><b>${t('map')}</b><br><span>⭐ ${journey.total()} / ${LEVEL_COUNT * 3}</span></div></button>
+      <button class="tile" data-a="friendsRoom">${art('friends')}<div><b>${t('withFriends')}</b><br><span>${t('withFriendsSub')}</span></div></button>
+      <button class="tile" data-a="joinRoom">${art('join')}<div><b>${t('join')}</b><br><span>${t('joinSub')}</span></div></button>
+      <button class="tile" data-a="daily">${art('daily')}<div><b>${t('daily')}</b><br><span id="dailySub">${t('dailySub')}</span></div></button>
+      <button class="tile" data-a="practice">${art('practice')}<div><b>${t('practice')}</b><br><span>${t('practiceSub')}</span></div></button>
+      <button class="tile" data-a="bot">${art('bot')}<div><b>${t('bots')}</b><br><span>${t('botsSub')}</span></div></button>
+      <button class="tile" data-a="endless">${art('endless')}<div><b>${t('endless')}</b><br><span>${t('endlessSub')}</span></div></button>
+      <button class="tile" data-a="tour">${art('tour')}<div><b>${t('tour')}</b><br><span>${t('tourSub')}</span></div></button>
     </div>`, { tab: 'play' });
   net.api('/api/daily').then((d) => { const el = document.getElementById('dailySub'); if (el) el.textContent = d.done ? `Done today ✓ · ${DIFF_BY_ID[d.difficulty].name}` : `${DIFF_BY_ID[d.difficulty].name} · ${d.players} played`; }).catch(() => {});
   refreshMe();
 };
 async function refreshMe() {
-  try { const me = await net.api('/api/me'); const changed = JSON.stringify(me) !== JSON.stringify(S.user); S.user = me; if (changed && current()[0] === 'play') routes.play(); } catch (e) { if (e.status === 401) signOut(); }
+  if (!S.token) return upgradeLocal();
+  try { const me = await net.api('/api/me'); const changed = JSON.stringify(me) !== JSON.stringify(S.user); S.user = me; store.set('lastUser', me); journey.use(me.id, me.journey); if (changed && current()[0] === 'play') routes.play(); } catch (e) { if (e.status === 401) signOut(); }
 }
-function signOut() { store.set('token', null); S.token = null; S.user = null; net.disconnect(); render(); }
+function signOut() { store.set('token', null); store.set('lastUser', null); S.token = null; S.user = null; net.disconnect(); render(); }
 
 Object.assign(actions, {
   settings: () => go('/settings'), history: () => go('/history'), toroom: () => go('/room'), totour: () => go('/tour'),
@@ -247,7 +269,47 @@ Object.assign(actions, {
   },
   tour: () => go('/tour'),
 });
-function online() { if (net.status !== 'online') { toast('You are offline — reconnecting…', { err: true }); return false; } return true; }
+function online() {
+  if (net.status === 'online') return true;
+  if (S.user?.local) upgradeLocal();
+  toast(net.status === 'connecting' ? 'Connecting… try again in a moment.' : 'You are offline — reconnecting…', { err: true });
+  return false;
+}
+
+// ---------- journey map ----------
+routes.journey = () => {
+  const next = journey.next();
+  shell(t('journey'), `<div class="jmap">
+    <div class="card row"><div>${art('journey', 'big')}</div><div class="grow"><b style="font-size:18px">${journey.cleared()} / ${LEVEL_COUNT} levels</b>
+      <div class="pbar"><i style="width:${(journey.cleared() / LEVEL_COUNT) * 100}%"></i></div></div><div class="center"><b style="font-size:18px">${journey.total()}</b><div class="small muted">of ${LEVEL_COUNT * 3} ⭐</div></div></div>
+    ${WORLDS.map((w, i) => {
+      const from = i * WORLD_SIZE + 1, open = journey.open(from);
+      return `<section class="world ${open ? '' : 'locked'}" style="--tint:${w.tint}"><h2>${i + 1}. ${w.name}${open ? '' : ` <span class="small muted">Finish ${WORLDS[i - 1].name} first</span>`}</h2>
+        <div class="levels">${Array.from({ length: WORLD_SIZE }, (_, k) => { const n = from + k, st = journey.stars(n), ok = journey.open(n);
+          return `<button class="lvl ${st ? 'done' : ''} ${n === next && !st ? 'now' : ''}" data-a="journeyLevel" data-v="${n}" ${ok ? '' : 'disabled'} aria-label="Level ${n}${ok ? `, ${st} stars` : ', locked'}"><b>${n}</b>${st ? starRow(st) : ''}</button>`; }).join('')}</div></section>`;
+    }).join('')}</div>`, { back: true });
+  document.querySelector('.lvl.now')?.scrollIntoView({ block: 'center' });
+};
+function startLevel(n) {
+  const lv = getLevel(Number(n));
+  if (!lv || !journey.open(lv.level)) return go('/journey', true);
+  launchSolo({ kind: 'journey', level: lv.level, par: lv.par, board: lv.board, mystery: lv.mystery, difficulty: 'normal', offline: true });
+}
+Object.assign(actions, {
+  journeyMap: () => go('/journey'),
+  journeyPlay: () => startLevel(journey.next()),
+  journeyLevel: (n) => { closeOverlay(); startLevel(n); },
+  journeyBack: () => { closeOverlay(); leaveMatch('/journey'); },
+  howTo: () => {
+    const el = overlay(`<div class="sheet stack"><h3>How to play</h3>
+      <div class="how">${art('practice')}<div>Tap a bottle to pick it up, then tap another to pour.</div></div>
+      <div class="how">${art('join')}<div>You can only pour onto the <b>same colour</b>, or into an empty bottle.</div></div>
+      <div class="how">${art('trophy')}<div>Fill every bottle with a single colour to win.</div></div>
+      <div class="how">${art('quick')}<div>In a race, both players get the same bottles. The first to finish wins.</div></div>
+      <button class="btn primary" data-x>Got it</button></div>`, { bottom: true });
+    el.querySelector('[data-x]').onclick = closeOverlay;
+  },
+});
 
 // ---------- join ----------
 routes.join = (prefill = '') => {
@@ -303,7 +365,7 @@ routes.room = () => {
       ${!guest ? `<div class="searching" style="padding:10px"><div class="flask">🧪</div><div class="muted">${t('waitingGuest')}</div></div>` : ''}
     </div>
     <div class="card stack">
-      <div class="row"><div class="grow"><div class="small muted">${t('difficulty')}</div><b>${DIFF_BY_ID[r.difficulty].name}</b> <span class="small muted">${DIFF_BY_ID[r.difficulty].colors} colors</span></div>
+      <div class="row"><div class="grow"><div class="small muted">${t('difficulty')}</div><b>${DIFF_BY_ID[r.difficulty].name}</b> <span class="small muted">${DIFF_BY_ID[r.difficulty].colors} colours</span></div>
       <div class="grow"><div class="small muted">${t('mode')}</div><b>${MODES[r.mode]}</b></div>
       ${isHost ? `<button class="btn sm ghost" data-a="roomSettings">Change</button>` : ''}</div>
       <div class="small muted">${modeHelp(r.mode)}</div>
@@ -320,8 +382,8 @@ Object.assign(actions, {
   copyCode: async () => { try { await navigator.clipboard.writeText(S.room.code); toast('Room ID copied.'); } catch { toast(S.room.code); } },
   shareCode: async () => {
     const url = `${location.origin}/#/join/${S.room.code}`;
-    const text = `Join my Water Sort Battle room: ${S.room.code}`;
-    if (navigator.share) { try { await navigator.share({ title: 'Water Sort Battle', text, url }); } catch {} }
+    const text = `Join my Colour Pour Challenge room: ${S.room.code}`;
+    if (navigator.share) { try { await navigator.share({ title: 'Colour Pour Challenge', text, url }); } catch {} }
     else { try { await navigator.clipboard.writeText(`${text} ${url}`); toast('Invite link copied.'); } catch {} }
   },
   kick: () => net.send({ t: 'room.kick' }),
@@ -406,6 +468,8 @@ class Game {
     this.mystery = online ? view.mystery : solo.mystery;
     this.startedAt = online ? view.startAt : Date.now();
     this.undosLeft = online ? view.me.undosLeft : Infinity;
+    this.hints = 0; this.plan = []; this.coach = !online && solo.kind === 'journey' && solo.level === 1;
+    this.canHint = !online && ['journey', 'practice'].includes(solo.kind);
     if (online) { this.seq = view.me.lastSeq; this.moves = view.me.moves; }
   }
   get me() { return this.view?.players.find((p) => p.id === S.user.id); }
@@ -415,18 +479,19 @@ class Game {
     const me = online ? this.me : { ...S.user, progress: null };
     const them = online ? this.them : null;
     const title = online ? `${v.modeName} · ${v.difficultyName}${v.series ? ` · Game ${v.series.game}` : ''}${v.tournament ? ` · ${v.tournament.round || ''}` : ''}`
+      : this.solo.kind === 'journey' ? `Level ${this.solo.level} · ${WORLDS[worldOf(this.solo.level)].name}`
       : `${{ practice: t('practice'), daily: t('daily'), endless: `${t('endless')} · Level ${this.solo.meta?.level || 1}` }[this.solo.kind]} · ${DIFF_BY_ID[this.solo.difficulty].name}`;
     document.body.classList.add('hide-tabs');
     $app.innerHTML = `<div class="match">
       <div class="mhead">
-        <div class="pcard">${avatar(me)}<div class="grow"><div class="nm">${esc(me.username)} <span class="small muted">(${t('you')})</span></div>
+        <div class="pcard">${avatar(me)}<div class="grow"><div class="nm">${esc(me.username)}${online ? ` <span class="small muted">(${t('you')})</span>` : ''}</div>
           <div class="sub" id="meSub"></div><div class="pbar"><i id="meBar"></i></div></div></div>
         <div class="timer" id="clock">0:00<small>${esc(title)}</small></div>
         ${them ? `<div class="pcard right">${avatar(them, false, them.connected)}<div class="grow"><div class="nm">${them.isBot ? '🤖 ' : ''}${esc(them.username)} ${them.country ? flagOf(them.country) : ''}</div>
           <div class="sub" id="opSub"></div><div class="pbar"><i id="opBar"></i></div></div></div>` : `<div class="pcard right"><div class="grow"><div class="sub" id="soloInfo"></div></div></div>`}
       </div>
       <div class="mbody">
-        <div class="mine"><canvas class="boardcv" id="cvMe" aria-label="Your bottles"></canvas><div id="myBubble"></div></div>
+        <div class="mine"><div class="coach" id="coach" role="status"></div><canvas class="boardcv" id="cvMe" aria-label="Your bottles"></canvas><div id="myBubble"></div></div>
         ${them ? `<div class="theirs" id="theirs"><h4>${esc(them.username)}'s board — completed bottles only</h4><canvas class="boardcv" id="cvOp"></canvas><div id="opBubble"></div><div id="opStatus"></div></div>` : ''}
       </div>
       <div class="mstats" id="mstats"></div>
@@ -434,7 +499,8 @@ class Game {
       <div class="mfoot">
         <button class="btn" id="undoBtn" data-a="undo">↶ ${t('undo')}</button>
         ${them ? `<button class="btn peek" data-a="peek">👀 Peek</button>` : ''}
-        ${!online && this.solo.kind === 'practice' ? `<button class="btn" data-a="restart">⟲ ${t('restart')}</button>` : ''}
+        <button class="btn" data-a="restart">⟲ ${t('restart')}</button>
+        ${this.canHint ? `<button class="btn hintbtn" data-a="hint">${art('hint')} ${t('hint')}</button>` : ''}
         ${!online && this.solo.kind === 'endless' ? `<button class="btn" data-a="endlessStop">⏹ Stop</button>` : ''}
         <button class="btn danger" data-a="forfeit">${t('forfeit')}</button>
       </div></div>`;
@@ -442,6 +508,8 @@ class Game {
       sound, settings: { quality: S.settings.quality, reducedMotion: S.settings.reducedMotion, symbols: S.settings.symbols },
       onMove: (f, to) => this.move(f, to),
       onComplete: () => this.hud(),
+      onSelect: () => this.coachText(),
+      onPourDone: () => this.afterPour(),
     });
     this.board.setBoard(this.myBoard, { mystery: this.mystery });
     if (online && document.getElementById('cvOp')) {
@@ -450,8 +518,55 @@ class Game {
       this.opp.setCompletedKnown(them.progress?.completedIdx || []);
     }
     this.tick = setInterval(() => this.clock(), 250);
-    this.hud(); this.clock();
+    this.hud(); this.clock(); this.intro();
     if (online && net.serverNow() < v.startAt) this.countdown();
+  }
+  // ----- guidance: tutorial, hints and dead ends -----
+  coachText(html) {
+    const el = document.getElementById('coach'); if (!el) return;
+    if (html === undefined) {
+      if (!this.coach || this.ended) return;
+      const sel = this.board.selected, h = this.board.hint;
+      html = !h ? '' : sel < 0 ? (this.moves ? 'Good! Now pick up the glowing bottle.' : 'Tap the glowing bottle to pick it up.')
+        : sel === h.from ? 'Now tap the other glowing bottle to pour.' : 'Not that one. Tap it again to put it down.';
+    }
+    el.innerHTML = html; el.classList.toggle('on', !!html);
+  }
+  intro() {
+    if (this.online || this.solo.kind !== 'journey') return;
+    if (this.coach) { this.showHint(true); return; }
+    const tips = { 2: 'Pour onto the same colour, or into an empty bottle.', 3: 'Stuck? Undo is free. A hint shows the way, but caps the level at 2 stars.', 81: 'Mystery bottles: a hidden colour shows once it reaches the top.' };
+    if (tips[this.solo.level]) this.coachText(tips[this.solo.level]);
+  }
+  showHint(free = false) {
+    if (this.ended || this.board.isBusy()) return;
+    if (!this.plan.length) {
+      const h = hintFor(this.myBoard);
+      if (h.dead) return this.deadEnd('This position can no longer be solved.');
+      if (!h.plan?.length) return toast('No hint for this one. Try an undo.');
+      this.plan = h.plan;
+    }
+    if (!free) { this.hints++; sound.select(); }
+    this.board.deselect(true);
+    this.board.hint = { from: this.plan[0][0], to: this.plan[0][1] };
+    this.coachText(); this.hud();
+  }
+  afterPour() {
+    if (this.ended || isSolved(this.myBoard) || this.board.isBusy()) return;
+    if (this.coach) this.showHint(true);
+    if (isStuck(this.myBoard)) this.deadEnd('No useful pours left.');
+  }
+  deadEnd(text) {
+    const canUndo = this.online ? this.undosLeft > 0 && this.view.rules.undo > 0 : this.history.length > 0;
+    const b = (a, label) => `<button class="btn sm violet" data-a="${a}">${label}</button>`;
+    this.coachText(`${text} ${canUndo ? b('undo', t('undo')) : ''} ${b('restart', t('restart'))}`);
+  }
+  restart() {
+    if (this.ended) return;
+    if (this.online) { net.send({ t: 'match.restart', matchId: this.view.id, seq: ++this.seq }); this.pending = []; this.coachText(''); return; }
+    this.myBoard = cloneBoard(this.initial); this.history = []; this.moveLog = []; this.moves = 0; this.plan = [];
+    if (this.solo.offline) { this.startedAt = Date.now(); this.hints = 0; } // server-timed runs keep their clock
+    this.board.setBoard(this.myBoard, { mystery: this.mystery }); this.coachText(''); this.hud(); this.intro();
   }
   clock() {
     const el = document.getElementById('clock'); if (!el) return;
@@ -481,7 +596,8 @@ class Game {
       set('opSub', `${p.completed ?? 0}/${total} · ${p.percent ?? 0}% · ${p.moves ?? 0} mv${p.out ? ' · out of moves' : ''}`);
       const ob = document.getElementById('opBar'); if (ob) ob.style.width = (p.percent ?? 0) + '%';
     }
-    if (!this.online) set('soloInfo', this.solo.kind === 'daily' ? 'Everyone gets this puzzle today' : this.solo.offline ? 'Offline practice' : '');
+    if (!this.online && this.solo.kind === 'journey') { const g = starGoals(this.solo.par); set('soloInfo', `${starRow(starsFor(this.solo.par, this.moves, this.hints))}<div>3 stars: ${g.three} moves</div>`); }
+    else if (!this.online) set('soloInfo', this.solo.kind === 'daily' ? 'Everyone gets this puzzle today' : this.solo.offline ? 'Offline practice' : '');
     const ub = document.getElementById('undoBtn');
     if (ub) {
       const can = !this.ended && (this.online ? this.undosLeft > 0 && this.view.rules.undo > 0 : this.history.length > 0);
@@ -521,6 +637,8 @@ class Game {
     const r = applyPour(this.myBoard, from, to);
     if (!r) return false;
     const before = this.myBoard;
+    this.plan = this.plan.length && this.plan[0][0] === from && this.plan[0][1] === to ? this.plan.slice(1) : [];
+    if (!this.coach) this.coachText('');
     this.myBoard = r.board; this.moves++;
     this.board.pour(from, to, r.board);
     if (this.online) {
@@ -540,12 +658,13 @@ class Game {
       return;
     }
     if (!this.history.length || this.board.isBusy()) return;
-    this.myBoard = this.history.pop(); this.moveLog.pop(); this.moves++;
+    this.myBoard = this.history.pop(); this.moveLog.pop(); this.moves = this.moveLog.length; this.plan = []; this.coachText('');
     this.board.setBoard(this.myBoard, { keepHidden: true }); sound.tap(); this.hud();
+    if (this.coach) this.showHint(true);
   }
   onAck(m) {
     this.pending = this.pending.filter((p) => p.seq > m.seq);
-    if (m.undo && m.ok) { this.myBoard = m.board; this.moves = m.moves; this.undosLeft = m.undosLeft; this.board.setBoard(m.board, { keepHidden: true }); sound.tap(); this.hud(); return; }
+    if (m.undo && m.ok) { this.myBoard = m.board; this.moves = m.moves; this.undosLeft = m.undosLeft; this.board.setBoard(m.board, m.restart ? { mystery: this.mystery } : { keepHidden: true }); this.coachText(''); sound.tap(); this.hud(); return; }
     if (m.undo && !m.ok) { this.undosLeft = m.undosLeft ?? this.undosLeft; this.hud(); return; }
     if (m.ok) { if (typeof m.moves === 'number') this.moves = Math.max(this.moves, m.moves); return; }
     if (m.board) { // server rejected -> authoritative resync
@@ -581,7 +700,7 @@ class Game {
     this.hud();
   }
   async onLocalSolved() {
-    this.board.locked = true;
+    this.board.locked = true; this.coachText('');
     if (this.online) { this.endMs = net.serverNow() - this.view.startAt; return; } // server decides the winner
     this.ended = true; this.endMs = Date.now() - this.startedAt;
     const s = this.solo;
@@ -594,14 +713,28 @@ class Game {
   soloResult(r) {
     sound.stopAll(); sound.victory(); confetti(120);
     const s = this.solo;
+    if (s.kind === 'journey') {
+      const got = starsFor(s.par, r.moves, this.hints), best = journey.record(s.level, got, this.moveLog, this.hints), g = starGoals(s.par);
+      const last = s.level === LEVEL_COUNT, worldEnd = s.level % WORLD_SIZE === 0 && journey.worldDone(worldOf(s.level));
+      account.checkJourney();
+      overlay(`<div class="sheet stack result center">${worldEnd ? art('trophy', 'trophyimg') : ''}${starRow(got, 'big')}
+        <h2>${worldEnd ? `${WORLDS[worldOf(s.level)].name} cleared!` : got === 3 ? 'Perfect pour!' : 'Level cleared!'}</h2>
+        <div class="muted">Level ${s.level} · ${r.moves} move${r.moves === 1 ? '' : 's'} · ${fmtTime(r.timeMs)}${best && got > 1 ? ' · new best' : ''}</div>
+        ${got < 3 ? `<div class="small muted">${this.hints ? 'Finish without a hint' : `Finish in ${g.three} moves or fewer`} for 3 stars.</div>` : ''}
+        ${last ? '' : `<button class="btn primary" data-a="journeyLevel" data-v="${s.level + 1}">Next level</button>`}
+        <div class="row"><button class="btn ghost grow" data-a="journeyLevel" data-v="${s.level}">⟲ ${t('playAgain')}</button><button class="btn ghost grow" data-a="journeyBack">${t('map')}</button></div></div>`, { dismiss: false });
+      return;
+    }
+    if (s.kind === 'daily') account.trophy('daily', 'Daily Pourer', '📅');
+    if (s.kind === 'endless' && s.meta.level >= 5) account.trophy('endless-5', 'Endless Five', '🌊');
     if (s.kind === 'endless' && r.next) {
-      const el = overlay(`<div class="sheet stack result center"><div class="trophy">🌊</div><h2>Level ${s.meta.level} cleared!</h2>
+      const el = overlay(`<div class="sheet stack result center">${art('endless', 'trophyimg')}<h2>Level ${s.meta.level} cleared!</h2>
         <div class="muted">${fmtTime(r.timeMs)} · ${r.moves} moves · next: ${DIFF_BY_ID[r.next.difficulty].name}</div>
         <button class="btn primary" data-n>Next level →</button><button class="btn ghost" data-a="endlessStop">Stop and save score</button></div>`, { dismiss: false });
       el.querySelector('[data-n]').onclick = () => { closeOverlay(); launchSolo({ ...r.next, kind: 'endless' }); };
       return;
     }
-    overlay(`<div class="sheet stack result center"><div class="trophy">🏆</div><h2>Solved!</h2>
+    overlay(`<div class="sheet stack result center">${art('trophy', 'trophyimg')}<h2>Solved!</h2>
       <div class="grid3"><div class="stat"><b>${fmtTime(r.timeMs)}</b><span>Time</span></div><div class="stat"><b>${r.moves}</b><span>Moves</span></div>
       <div class="stat"><b>${r.rank ? '#' + r.rank : DIFF_BY_ID[s.difficulty].name}</b><span>${r.rank ? 'Today' : 'Difficulty'}</span></div></div>
       ${r.xp?.leveledUp ? `<div class="delta up">⬆ Level up! Level ${r.xp.level}</div>` : ''}
@@ -627,6 +760,7 @@ class Game {
       const won = result.winnerId === S.user.id, draw = result.draw;
       const opp = this.them;
       const winner = this.view.players.find((p) => p.id === result.winnerId);
+      if (won) { account.trophy('first-win', 'First Win', '🏆'); if (result.series && result.seriesOver) account.trophy('best-of-three', 'Series Winner', '🥇'); if (this.view.tournament?.round === 'Final') account.trophy('champion', 'Tournament Champion', '👑'); }
       if (won) { sound.victory(); confetti(); } else if (!draw) sound.defeat();
       const reason = { completed: '', disconnect: `${esc(opp?.username)} disconnected.`, forfeit: won ? `${esc(opp?.username)} left the match.` : 'You left the match.',
         time_up: 'Time is up — most bottles completed wins.', moves_exhausted: 'Out of moves — best progress wins.', both_disconnected: 'Both players disconnected.' }[result.reason] || '';
@@ -640,7 +774,7 @@ class Game {
            ${this.view.kind === 'quick' ? `<button class="btn violet" data-a="findAnother">Find Another Match</button>` : ''}
            <button class="btn ghost" data-a="home">${t('lobby')}</button>`;
       overlay(`<div class="sheet stack result">
-        <div class="trophy">${won ? '🏆' : draw ? '🤝' : '💧'}</div>
+        ${draw ? '<div class="trophy">🤝</div>' : art(won ? 'trophy' : 'spill', 'trophyimg')}
         <h2>${won ? t('victory') : draw ? t('draw') : t('defeat')}</h2>
         ${winner ? `<div class="row" style="justify-content:center">${avatar(winner)}<div><b>${esc(winner.username)}</b><div class="small muted">${won ? 'You sorted it first!' : 'Opponent won'}</div></div></div>` : ''}
         ${reason ? `<div class="center muted small">${reason}</div>` : ''}
@@ -667,13 +801,22 @@ function endGameView() { S.game?.destroy(); S.game = null; }
 
 Object.assign(actions, {
   undo: () => S.game?.undo(),
-  restart: () => { const g = S.game; if (!g || g.ended) return; g.myBoard = cloneBoard(g.initial); g.history = []; g.moveLog = []; g.moves = 0; g.startedAt = Date.now(); g.board.setBoard(g.myBoard, { mystery: g.mystery }); g.hud(); },
+  restart: () => {
+    const g = S.game; if (!g || g.ended || g.board.isBusy() || (!g.moves && !g.moveLog.length)) return;
+    if (!g.online) return g.restart();
+    if (net.serverNow() < g.view.startAt) return;
+    const el = overlay(`<div class="sheet stack center"><h3>Start this puzzle again?</h3><div class="muted small">Your bottles go back to the start. The clock${g.view.rules.moveLimit ? ' and your move count keep' : ' keeps'} going.</div>
+      <div class="row"><button class="btn ghost grow" data-x>${t('cancel')}</button><button class="btn primary grow" data-y>${t('restart')}</button></div></div>`);
+    el.querySelector('[data-x]').onclick = closeOverlay;
+    el.querySelector('[data-y]').onclick = () => { closeOverlay(); if (S.game === g) g.restart(); };
+  },
+  hint: () => S.game?.showHint(),
   peek: () => document.getElementById('theirs')?.classList.toggle('open'),
   chat: (i) => { if (S.game?.online) net.send({ t: 'match.chat', matchId: S.game.view.id, msgId: Number(i) }); },
   forfeit: () => {
     const g = S.game;
     if (!g) return go('/play');
-    if (!g.online || g.ended) { if (!g.online && g.solo.kind === 'endless' && !g.ended) return actions.endlessStop(); closeOverlay(); return leaveMatch(); }
+    if (!g.online || g.ended) { if (!g.online && g.solo.kind === 'endless' && !g.ended) return actions.endlessStop(); closeOverlay(); return leaveMatch(g.solo?.kind === 'journey' ? '/journey' : '/play'); }
     const el = overlay(`<div class="sheet stack center"><h3>Leave this match?</h3><div class="muted small">Leaving counts as a loss${g.view.kind === 'bot' ? '' : ' and costs rating'}.</div>
       <div class="row"><button class="btn ghost grow" data-x>Stay</button><button class="btn danger grow" data-y>Leave</button></div></div>`);
     el.querySelector('[data-x]').onclick = closeOverlay;
@@ -692,7 +835,7 @@ Object.assign(actions, {
     const g = S.game; if (!g) return;
     try {
       const r = await net.api('/api/solo/endless/stop', { method: 'POST', body: { sessionId: g.solo.sessionId } });
-      overlay(`<div class="sheet stack center"><div class="trophy">♾️</div><h2>${r.levels} level${r.levels === 1 ? '' : 's'} cleared</h2><div class="muted">Personal best: ${r.best}</div>
+      overlay(`<div class="sheet stack center">${art('endless', 'trophyimg')}<h2>${r.levels} level${r.levels === 1 ? '' : 's'} cleared</h2><div class="muted">Personal best: ${r.best}</div>
         <button class="btn primary" data-a="home">${t('lobby')}</button></div>`, { dismiss: false });
     } catch { closeOverlay(); leaveMatch(); }
   },
@@ -748,7 +891,7 @@ routes.history = async () => {
 };
 
 // ---------- leaderboards ----------
-const LB_SCOPES = [['global', 'Global'], ['friends', 'Friends'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['country', 'Country'], ['difficulty', 'By difficulty'], ['daily', 'Daily'], ['endless', 'Endless']];
+const LB_SCOPES = [['global', 'Global'], ['friends', 'Friends'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['country', 'Country'], ['difficulty', 'By difficulty'], ['daily', 'Daily'], ['journey', 'Journey'], ['endless', 'Endless']];
 routes.ranks = async () => {
   const sc = S.lbScope;
   shell(t('ranks'), `<div class="seg" style="margin:4px 0 10px">${LB_SCOPES.map(([k, v]) => `<button data-a="lb" data-v="${k}" class="${k === sc ? 'on' : ''}">${v}</button>`).join('')}</div>
@@ -758,7 +901,7 @@ routes.ranks = async () => {
   try {
     const q = new URLSearchParams({ scope: sc, difficulty: S.lbDiff });
     const { rows } = await net.api('/api/leaderboard?' + q);
-    const label = { global: 'rating', friends: 'rating', country: 'rating', weekly: 'wins', monthly: 'wins', difficulty: 'best win', daily: 'time', endless: 'levels' }[sc];
+    const label = { global: 'rating', friends: 'rating', country: 'rating', weekly: 'wins', monthly: 'wins', difficulty: 'best win', daily: 'time', journey: 'stars', endless: 'levels' }[sc];
     const val = (r) => (sc === 'difficulty' || sc === 'daily' ? fmtTime(r.value) : r.value);
     document.getElementById('lb').innerHTML = rows.length ? `<div class="list">${rows.map((r, i) => `<div class="item" style="${r.id === S.user.id ? 'background:var(--card2);border-radius:12px' : ''}">
       <div class="rank r${i + 1}">${i < 3 ? ['🥇', '🥈', '🥉'][i] : i + 1}</div>${playerLine(r, `<div class="center"><b>${val(r)}</b><div class="small muted">${label}</div></div>`)}</div>`).join('')}</div>`
@@ -826,7 +969,7 @@ routes.profile = async () => {
       <div style="font-size:22px;font-weight:600">${esc(u.username)} ${u.country ? flagOf(u.country) : ''} <button class="iconbtn" style="display:inline-grid;width:36px;height:36px" data-a="rename" aria-label="Rename">✏️</button></div>
       <div><span class="tier ${u.tier}" style="font-size:14px">${u.tier}</span> · ${u.rating} rating</div>
       <div class="small muted">Level ${u.level}</div><div class="pbar"><i style="width:${Math.round(((u.xp - xpPrev) / Math.max(1, xpNext - xpPrev)) * 100)}%"></i></div>
-      ${u.isGuest ? `<div class="small muted">Guest account — link Google to keep progress across devices.</div><div id="glink" style="display:flex;justify-content:center"></div>${S.config?.googleClientId ? '' : '<div class="small muted">(Google sign-in is not configured on this server.)</div>'}` : '<div class="small muted">✓ Linked account</div>'}
+      ${u.isGuest ? `<div class="small muted">Guest account${S.config?.googleClientId ? ' — link Google to keep progress across devices.' : ', saved on this device.'}</div><div id="glink" style="display:flex;justify-content:center"></div>` : '<div class="small muted">✓ Linked account</div>'}
     </div>
     <div class="grid3">
       <div class="stat"><b>${st.totalMatches || 0}</b><span>Matches</span></div><div class="stat"><b>${st.wins || 0}</b><span>Victories</span></div><div class="stat"><b>${st.losses || 0}</b><span>Defeats</span></div>
@@ -835,6 +978,7 @@ routes.profile = async () => {
     </div>
     <button class="btn block" data-a="history">📜 Match History</button>
     <button class="btn block" data-a="settings">⚙️ ${t('settings')}</button>
+    <button class="btn block" data-a="howTo">❓ How to play</button>
     <button class="btn ghost block" data-a="signout">Sign out on this device</button>
   </div>`, { tab: 'profile' });
   if (u.isGuest) renderGoogle(document.getElementById('glink'), true);
@@ -868,7 +1012,7 @@ routes.settings = () => {
       <div class="switch"><span>Language</span><select class="input" style="width:auto" data-sel="lang">${Object.entries(LANGS).map(([k, v]) => `<option value="${k}" ${k === s.lang ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
       <div class="switch"><span>Animation quality</span><select class="input" style="width:auto" data-sel="quality">${['high', 'medium', 'low'].map((q) => `<option ${q === s.quality ? 'selected' : ''}>${q}</option>`).join('')}</select></div>
       ${sw('reducedMotion', 'Reduced animation', 'Faster pours, no particles')}
-      ${sw('symbols', 'Color symbols', 'Shapes on each liquid — helps color-blind players')}</div>
+      ${sw('symbols', 'Colour symbols', 'Shapes on each liquid — helps colour-blind players')}</div>
     <h2>Privacy</h2><div class="card">
       <div class="switch"><span>Country</span><select class="input" style="width:auto" data-country><option value="">Not set</option>${COUNTRIES.map((c) => `<option value="${c}" ${c === u.country ? 'selected' : ''}>${flagOf(c)} ${c}</option>`).join('')}</select></div>
       <label class="switch"><div><div>Show my country</div><div class="small muted">To opponents and on country leaderboards</div></div><input type="checkbox" class="toggle" data-showcountry ${u.country === null && u.isGuest ? '' : 'checked'}></label></div>
@@ -892,7 +1036,7 @@ net.on('status', ({ status }) => {
   const el = document.getElementById('conn');
   if (el) { el.className = 'conn ' + status; el.lastChild.textContent = status === 'online' ? 'Online' : status === 'connecting' ? 'Connecting' : 'Offline'; }
 });
-net.on('welcome', (m) => { if (m.user) S.user = m.user; });
+net.on('welcome', (m) => { if (m.user) S.user = m.user; journey.flush(); });
 net.on('closed', ({ code }) => { if (code === 4001) toast('Signed in on another tab or device.', { err: true }); if (code === 4401) signOut(); });
 net.on('banned', (m) => { overlay(`<div class="sheet center stack"><h2>Account suspended</h2><div class="muted">${esc(m.reason || '')}</div></div>`, { dismiss: false }); });
 net.on('session.replaced', () => {});
@@ -943,7 +1087,7 @@ net.on('friends.changed', async () => { try { S.friends = await net.api('/api/fr
 net.on('invite', (m) => {
   const text = `${m.from.username} invited you to ${m.kind === 'tour' ? 'a tournament' : 'a room'} (${m.code})`;
   toast(text, { action: { label: 'Join', run: () => net.send({ t: m.kind === 'tour' ? 'tour.join' : 'room.join', code: m.code }) } });
-  if (document.hidden && S.settings.notifications && 'Notification' in window && Notification.permission === 'granted') new Notification('Water Sort Battle', { body: text, icon: '/icon.svg' });
+  if (document.hidden && S.settings.notifications && 'Notification' in window && Notification.permission === 'granted') new Notification('Colour Pour Challenge', { body: text, icon: '/img/icon-192.png' });
 });
 
 // ---------- boot ----------
@@ -959,13 +1103,15 @@ async function boot() {
   } catch { S.config = null; }
   if (S.token) {
     net.setToken(S.token);
-    try { S.user = await net.api('/api/me'); net.connect(S.user.id); }
+    try { S.user = await net.api('/api/me'); net.connect(S.user.id); journey.use(S.user.id, S.user.journey); }
     catch (e) {
       if (e.status === 401) { S.token = null; store.set('token', null); }
-      else { S.user = store.get('lastUser', null); if (S.user) net.connect(S.user.id); }
+      else { S.user = store.get('lastUser', null); if (S.user) { net.connect(S.user.id); journey.use(S.user.id); } }
     }
   }
-  if (S.user) store.set('lastUser', S.user);
+  if (!S.token) { const l = store.get('lastUser', null); if (l?.local) { S.user = l; journey.use('local'); upgradeLocal(); } }
+  if (S.user) { store.set('lastUser', S.user); account.start(); }
+  journey.onChange(() => { if (['play', 'journey'].includes(current()[0])) render(); });
   const [r, code] = current();
   if (r === 'join' && code && !S.user) store.set('pendingJoin', code);
   render();

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png',
+  '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp', '.ttf': 'font/ttf',
   '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.md': 'text/plain; charset=utf-8' };
 
 export async function startServer({ port = Number(process.env.PORT) || 8787, quiet = false } = {}) {
@@ -32,7 +32,7 @@ export async function startServer({ port = Number(process.env.PORT) || 8787, qui
   });
   return new Promise((resolve) => server.listen(port, () => {
     const actual = server.address().port;
-    if (!quiet) console.log(`Water Sort Battle on http://localhost:${actual}  [${store.kind} store]  (admin token: ${localAdminToken()})`);
+    if (!quiet) console.log(`Colour Pour Challenge on http://localhost:${actual}  [${store.kind} store]  (admin token: ${localAdminToken()})`);
     resolve({ server, port: actual, store, adminToken: localAdminToken(), close: () => new Promise((r) => server.close(r)) });
   }));
 }

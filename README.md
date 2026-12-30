@@ -1,13 +1,14 @@
-# Water Sort Battle
+# Colour Pour Challenge
 
-Two players get the same water-sort puzzle. Each solves their own copy. The server checks every move, and the first player to sort every bottle wins.
+(Repo and address keep the first name, `water-sort-battle`.) Play 120 Journey levels alone, or race: two players get the same water-sort puzzle. Each solves their own copy. The server checks every move, and the first player to sort every bottle wins.
 
 Live: https://water-sort-battle.vercel.app · admin: `/admin`
 
 ```bash
 npm install
 npm start            # http://localhost:8787 — Firestore if firebase-service-account.json exists, else in-memory
-npm test             # puzzle engine + real multi-client tests (in-memory store)
+npm test             # puzzle engine, journey levels + real multi-client tests (in-memory store)
+npm run levels       # rebuild shared/levels.js, the 120 Journey levels
 npm run rules:deploy # merge this game's block into the shared project's live Firestore rules
 ```
 
@@ -33,6 +34,13 @@ Hosting and the referee run on **Vercel**; all data and live updates run on **Fi
 
 ### Environment (Vercel)
 `FIREBASE_SERVICE_ACCOUNT` (base64 service-account JSON, secret), `ADMIN_TOKEN`, optional `GOOGLE_CLIENT_ID` and `SOUND_FILES`. Locally the key lives in `firebase-service-account.json`, which is git-ignored.
+
+## Journey
+120 fixed levels in 6 worlds (`shared/levels.js`). Each has a "par" from a wide beam search; stars compare your moves with it, and using a hint caps a level at two. Levels play offline. Finishes queue on the device and go to `POST /api/journey`, which replays the moves before saving the stars. Inside games.baniantreee.com the stars and trophies also go to the player's Baniantree account.
+
+Hints and the dead-end check use the same engine (`hintFor`, `isStuck`). Restarting an online match keeps the clock and the move count.
+
+Art in `public/img` was made with ChatGPT.
 
 ## Known gaps
 - **Scale:** lobby actions (rooms, queue) share one Firestore document, which handles roughly one write a second comfortably. Matches are already sharded. A busy launch would need the lobby split by room.

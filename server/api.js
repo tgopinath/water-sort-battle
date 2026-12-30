@@ -4,6 +4,7 @@
 // (GET /api/events is the polling fallback used by tests and memory-mode dev).
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { openStore, P } from './store.js';
+import { getLevel } from '../shared/levels.js';
 import * as Pl from './players.js';
 import { withHub, loadConfig, saveConfig, roomLookup, BOT_LEVELS, presencePath } from './hub.js';
 import { generatePuzzle, replay, DIFFICULTIES, DIFF_BY_ID, MODES, hashSeed } from '../shared/engine.js';
@@ -98,6 +99,8 @@ async function leaderboard(store, scope, user, { difficulty, country }, cfg) {
     const ds = (await store.query(`${P}daily`, { where: [['day', '==', today()]] })).sort((a, b) => a.timeMs - b.timeMs || a.moves - b.moves).slice(0, LIMIT * 2);
     const us = await store.getMany(ds.map((d) => Pl.U(d.uid)));
     rows = ds.map((d, i) => us[i] && { id: d.uid, ...us[i], value: d.timeMs, moves: d.moves }).filter(Boolean);
+  } else if (scope === 'journey') {
+    rows = (await store.query(users, { orderBy: ['journeyStars', 'desc'], limit: LIMIT * 2 })).filter((u) => u.journeyStars > 0).map((u) => ({ ...u, value: u.journeyStars }));
   } else if (scope === 'endless') {
     rows = (await store.query(users, { orderBy: ['endlessBest', 'desc'], limit: LIMIT * 2 })).filter((u) => u.endlessBest > 0).map((u) => ({ ...u, value: u.endlessBest }));
   } else {
@@ -247,7 +250,7 @@ async function route(store, req, res, p, m, url, body) {
     return json(res, 200, { cursor: rows.length ? rows[rows.length - 1].at : since || Date.now() * 1000, now: Date.now(), events: rows.map((r) => JSON.parse(r.p)) });
   }
 
-  if (p === '/api/me' && m === 'GET') { await Pl.touch(store, me.id); return json(res, 200, Pl.publicProfile(me)); }
+  if (p === '/api/me' && m === 'GET') { await Pl.touch(store, me.id); return json(res, 200, { ...Pl.publicProfile(me), journey: me.journey || {} }); }
   if (p === '/api/me' && m === 'PATCH') {
     if (body.username !== undefined) {
       const r = await Pl.rename(store, me.id, me.username, body.username);
@@ -367,6 +370,14 @@ async function route(store, req, res, p, m, url, body) {
       out.next = { sessionId: id, difficulty, board: next.board, capacity: next.capacity, mystery: next.mystery, meta: nm };
     }
     return json(res, 200, out);
+  }
+  // Journey levels are fixed and playable offline; the server replays the moves before it saves the stars.
+  if (p === '/api/journey' && m === 'POST') {
+    const lv = getLevel(Number(body.level));
+    if (!lv) return json(res, 404, { error: 'no_level' });
+    const moves = Array.isArray(body.moves) ? body.moves.filter((x) => Array.isArray(x) && x.length === 2).slice(0, 2000) : [];
+    if (!replay(lv.board, moves).solved) return json(res, 400, { error: 'invalid_solution' });
+    return json(res, 200, await Pl.recordJourney(store, me.id, lv.level, moves.length, Number(body.hints) || 0));
   }
   if (p === '/api/solo/endless/stop' && m === 'POST') {
     const sid = String(body.sessionId || '');
