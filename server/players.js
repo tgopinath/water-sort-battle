@@ -157,6 +157,34 @@ export async function recordJourney(db, uid, level, moves, hints) {
   });
 }
 
+/**
+ * Signing in on a device that was played as a guest: folds the guest's progress into the account and retires the guest.
+ * Best stars, times and streaks win; XP and match counts add up (stars both had are paid once). Runs once per guest.
+ */
+export async function mergeGuest(db, guestId, intoId) {
+  if (guestId === intoId) return false;
+  return db.tx(async (t) => {
+    const g = await t.get(U(guestId)), u = await t.get(U(intoId));
+    if (!g || !u || !g.isGuest || g.mergedInto || g.banned) return false;
+    const a = u.journey || {}, b = g.journey || {}, journey = { ...a };
+    for (const [k, v] of Object.entries(b)) journey[k] = Math.max(journey[k] || 0, v);
+    const shared = totalStars(a) + totalStars(b) - totalStars(journey);
+    applyXp(u, Math.max(0, (g.xp || 0) - shared * 5));
+    u.journey = journey; u.journeyStars = totalStars(journey);
+    u.endlessBest = Math.max(u.endlessBest || 0, g.endlessBest || 0);
+    const s = { ...STATS0, ...(u.stats || {}) }, h = { ...STATS0, ...(g.stats || {}) };
+    if (!s.totalMatches && h.totalMatches) { u.rating = g.rating; s.winStreak = h.winStreak; } // otherwise the account keeps its own rating
+    for (const k of ['totalMatches', 'wins', 'losses', 'draws', 'totalTime', 'timedCompletions', 'puzzlesSolved', 'disconnects']) s[k] += h[k];
+    s.bestStreak = Math.max(s.bestStreak, h.bestStreak); s.highestLevel = Math.max(s.highestLevel, h.highestLevel);
+    if (h.bestTime != null && (s.bestTime == null || h.bestTime < s.bestTime)) s.bestTime = h.bestTime;
+    u.stats = s; u.bestWin = { ...(u.bestWin || {}) };
+    for (const [k, v] of Object.entries(g.bestWin || {})) if (!u.bestWin[k] || v < u.bestWin[k]) u.bestWin[k] = v;
+    t.set(U(intoId), u);
+    t.set(U(guestId), { ...g, mergedInto: intoId });
+    return true;
+  });
+}
+
 export function eloDelta(ra, rb, score, difficulty, k = 32) {
   const mult = DIFF_BY_ID[difficulty]?.mult ?? 1;
   const expected = 1 / (1 + 10 ** ((rb - ra) / 400));

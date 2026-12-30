@@ -1,5 +1,6 @@
 // Colour Pour Challenge — app shell, screens and game controllers.
 import { net } from './net.js';
+import { googleToken, googleSupport, googleSignOut, warmGoogle } from './google.js';
 import { sound } from './sound.js';
 import { BoardView } from './board.js';
 import { confetti } from './fx.js';
@@ -173,8 +174,8 @@ function onboarding() {
     <div class="field" style="text-align:left"><label for="nm">Choose a player name</label>
       <input id="nm" class="input" maxlength="18" placeholder="e.g. FizzyPotion" autocomplete="nickname"></div>
     <button class="btn primary block" id="guest">Play</button>
-    <div id="gbtn" style="display:flex;justify-content:center"></div>
-    <p class="small muted" style="margin:0">Free, no sign-up. Your progress is saved on this device.</p>
+    <div id="gbtn"></div>
+    <p class="small muted" style="margin:0">Play right away, or use Google to keep your progress on every device.</p>
   </div></main>`;
   document.getElementById('guest').onclick = async () => {
     sound.unlock();
@@ -188,8 +189,8 @@ function onboarding() {
   };
   renderGoogle(document.getElementById('gbtn'));
 }
-function signedIn(token, user) {
-  const carry = S.user?.local ? 'local' : null;
+function signedIn(token, user, carry = S.user?.local ? 'local' : null) {
+  if (S.user && S.user.id !== user.id) { net.disconnect(); S.room = S.tour = S.mm = null; } // events must follow the new player
   S.token = token; S.user = user; store.set('token', token); store.set('lastUser', user);
   net.setToken(token); net.connect(user.id); journey.use(user.id, user.journey, carry); account.start();
   if (!location.hash || location.hash === '#') go('/play', true); else render();
@@ -202,21 +203,32 @@ async function upgradeLocal() {
   try { const r = await net.api('/api/auth/guest', { method: 'POST', body: { username: S.user.username } }); signedIn(r.token, r.user); } catch {} finally { upgrading = false; }
 }
 window.addEventListener('online', upgradeLocal);
-function renderGoogle(el, link = false) {
-  const id = S.config?.googleClientId;
-  if (!id || !el) return;
-  const init = () => {
-    window.google.accounts.id.initialize({ client_id: id, callback: async ({ credential }) => {
-      try {
-        const r = await net.api('/api/auth/google', { method: 'POST', body: { credential } });
-        if (r.token) signedIn(r.token, r.user); else { S.user = r.user; toast('Google account linked.'); render(); }
-      } catch (e) { toast('Google sign-in failed: ' + e.message, { err: true }); }
-    } });
-    window.google.accounts.id.renderButton(el, { theme: 'filled_black', shape: 'pill', text: link ? 'continue_with' : 'signin_with' });
-  };
-  if (window.google?.accounts) return init();
-  const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.async = true; s.onload = init; document.head.append(s);
+const G_LOGO = '<svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59a14.5 14.5 0 0 1 0-9.18l-7.98-6.19a24 24 0 0 0 0 21.56l7.98-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>';
+function renderGoogle(el) {
+  if (!el || !S.config?.google) return; // offline: nothing to sign in to
+  if (googleSupport() === 'update') { el.innerHTML = '<div class="small muted">Get the newest version of the app to sign in with Google.</div>'; return; }
+  warmGoogle(S.config.google)?.catch(() => {});
+  el.innerHTML = `<button class="btn google block" data-a="google">${G_LOGO}<span>Continue with Google</span></button>`;
 }
+let signingIn = false;
+actions.google = async (_, btn) => {
+  if (signingIn && nativeApp) return; // on the web a second tap reopens the popup (Google reports a closed one only after some seconds)
+  signingIn = true; btn?.setAttribute('aria-busy', 'true');
+  try {
+    const credential = await googleToken(S.config?.google);
+    if (!credential) return;
+    await journey.flush(); // stars earned on this device reach the server before the two are joined
+    const from = S.user?.isGuest ? S.user.id : null, username = document.getElementById('nm')?.value || S.user?.username;
+    const r = await net.api('/api/auth/google', { method: 'POST', body: { credential, username } });
+    if (r.token) signedIn(r.token, r.user, from);
+    else { S.user = r.user; store.set('lastUser', r.user); journey.use(r.user.id, r.user.journey); render(); }
+    toast(r.linked ? 'Google linked. Your progress now follows you.' : r.merged || from === 'local' ? 'Signed in. Progress from this device was added.' : `Welcome, ${r.user.username}!`);
+  } catch (e) {
+    console.warn('google sign-in', e);
+    const blocked = /popup-blocked/.test(e?.code || '');
+    toast(blocked ? 'Your browser blocked the Google window. Allow pop-ups and try again.' : e?.message === 'banned' ? 'This account is suspended.' : 'Google sign-in did not finish. Please try again.', { err: true });
+  } finally { signingIn = false; btn?.removeAttribute('aria-busy'); }
+};
 
 // ---------- home ----------
 routes.play = async () => {
@@ -254,7 +266,7 @@ async function refreshMe() {
   if (!S.token) return upgradeLocal();
   try { const me = await net.api('/api/me'); const changed = JSON.stringify(me) !== JSON.stringify(S.user); S.user = me; store.set('lastUser', me); journey.use(me.id, me.journey); if (changed && current()[0] === 'play') routes.play(); } catch (e) { if (e.status === 401) signOut(); }
 }
-function signOut() { store.set('token', null); store.set('lastUser', null); S.token = null; S.user = null; net.disconnect(); render(); }
+function signOut() { googleSignOut(); store.set('token', null); store.set('lastUser', null); S.token = null; S.user = null; net.disconnect(); render(); }
 
 Object.assign(actions, {
   settings: () => go('/settings'), history: () => go('/history'), toroom: () => go('/room'), totour: () => go('/tour'),
@@ -982,7 +994,7 @@ routes.profile = async () => {
       <div style="font-size:22px;font-weight:600">${esc(u.username)} ${u.country ? flagOf(u.country) : ''} <button class="iconbtn" style="display:inline-grid;width:36px;height:36px" data-a="rename" aria-label="Rename">✏️</button></div>
       <div><span class="tier ${u.tier}" style="font-size:14px">${u.tier}</span> · ${u.rating} rating</div>
       <div class="small muted">Level ${u.level}</div><div class="pbar"><i style="width:${Math.round(((u.xp - xpPrev) / Math.max(1, xpNext - xpPrev)) * 100)}%"></i></div>
-      ${u.isGuest ? `<div class="small muted">Guest account${S.config?.googleClientId ? ' — link Google to keep progress across devices.' : ', saved on this device.'}</div><div id="glink" style="display:flex;justify-content:center"></div>` : '<div class="small muted">✓ Linked account</div>'}
+      ${u.isGuest ? '<div class="small muted">Your progress is only on this device. Sign in to keep it everywhere.</div><div id="glink"></div>' : '<div class="small muted">✓ Saved with Google on all your devices</div>'}
     </div>
     <div class="grid3">
       <div class="stat"><b>${st.totalMatches || 0}</b><span>Matches</span></div><div class="stat"><b>${st.wins || 0}</b><span>Victories</span></div><div class="stat"><b>${st.losses || 0}</b><span>Defeats</span></div>
@@ -994,7 +1006,7 @@ routes.profile = async () => {
     <button class="btn block" data-a="howTo">❓ How to play</button>
     <button class="btn ghost block" data-a="signout">Sign out on this device</button>
   </div>`, { tab: 'profile' });
-  if (u.isGuest) renderGoogle(document.getElementById('glink'), true);
+  if (u.isGuest) renderGoogle(document.getElementById('glink'));
 };
 Object.assign(actions, {
   pickAvatar: () => {
@@ -1009,7 +1021,7 @@ Object.assign(actions, {
       catch (e) { toast(e.message === 'name_taken' ? 'That name is taken.' : 'Name must be at least 3 letters.', { err: true }); }
     };
   },
-  signout: () => { if (confirm('Sign out? Guest progress can only be recovered on this device if you stay signed in.')) signOut(); },
+  signout: () => { if (confirm(S.user?.isGuest ? 'Sign out? You are playing as a guest, so this progress will be lost. Sign in with Google first to keep it.' : 'Sign out? Your progress stays saved with your Google account.')) signOut(); },
 });
 
 routes.settings = () => {
@@ -1030,8 +1042,9 @@ routes.settings = () => {
       <div class="switch"><span>Country</span><select class="input" style="width:auto" data-country><option value="">Not set</option>${COUNTRIES.map((c) => `<option value="${c}" ${c === u.country ? 'selected' : ''}>${flagOf(c)} ${c}</option>`).join('')}</select></div>
       <label class="switch"><div><div>Show my country</div><div class="small muted">To opponents and on country leaderboards</div></div><input type="checkbox" class="toggle" data-showcountry ${u.country === null && u.isGuest ? '' : 'checked'}></label></div>
     <h2>Notifications</h2><div class="card">${sw('notifications', 'Invite notifications', 'Alert me when a friend invites me while the app is in the background')}</div>
-    <h2>Account</h2><div class="card stack"><div class="small muted">Player ID: ${esc(u.id)}</div><button class="btn ghost" data-a="rename">Change name</button><button class="btn danger" data-a="signout">Sign out</button></div>
+    <h2>Account</h2><div class="card stack">${u.isGuest ? '<div id="glink"></div>' : '<div>✓ Signed in with Google</div>'}<div class="small muted">Player ID: ${esc(u.id)}</div><button class="btn ghost" data-a="rename">Change name</button><button class="btn danger" data-a="signout">Sign out</button></div>
   </div>`, { back: true });
+  if (u.isGuest) renderGoogle(document.getElementById('glink'));
   $app.querySelectorAll('[data-set]').forEach((el) => el.onchange = async () => {
     const k = el.dataset.set;
     if (k === 'notifications' && el.checked && 'Notification' in window) { const p = await Notification.requestPermission(); if (p !== 'granted') { el.checked = false; toast('Notifications are blocked in your browser.'); } }

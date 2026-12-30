@@ -33,7 +33,7 @@ Hosting and the referee run on **Vercel**; all data and live updates run on **Fi
 | Admin dashboard | `public/admin.html` |
 
 ### Environment (Vercel)
-`FIREBASE_SERVICE_ACCOUNT` (base64 service-account JSON, secret), `ADMIN_TOKEN`, optional `GOOGLE_CLIENT_ID` and `SOUND_FILES`. Locally the key lives in `firebase-service-account.json`, which is git-ignored.
+`FIREBASE_SERVICE_ACCOUNT` (base64 service-account JSON, secret), `ADMIN_TOKEN`, optional `GOOGLE_CLIENT_ID` (defaults to the shared Firebase project's web client) and `SOUND_FILES`. Locally the key lives in `firebase-service-account.json`, which is git-ignored.
 
 ## Journey
 120 fixed levels in 6 worlds (`shared/levels.js`). Each has a "par" from a wide beam search; stars compare your moves with it, and using a hint caps a level at two. Levels play offline. Finishes queue on the device and go to `POST /api/journey`, which replays the moves before saving the stars. Inside games.baniantreee.com the stars and trophies also go to the player's Baniantree account.

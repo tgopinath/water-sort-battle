@@ -255,3 +255,5 @@ input[type=range] { accent-color: var(--accent); width: 140px; }
 @media (max-height: 520px) and (orientation: landscape) { .mstats { display: none; } .mfoot .btn { min-height: 44px; } }
 :root[data-theme="light"] .timer { background: #fff; }
 :root[data-theme="light"] .appbar .logo { background: linear-gradient(90deg, #d11f72, #7a3cf0, #0f7fc4); -webkit-background-clip: text; background-clip: text; }
+.btn.google { background: #fff; color: #1f1f1f; border: 1px solid #747775; display: flex; align-items: center; justify-content: center; gap: 12px; box-shadow: none; }
+.btn.google[aria-busy] { opacity: .6; }

@@ -9,7 +9,8 @@ import * as Pl from './players.js';
 import { withHub, loadConfig, saveConfig, roomLookup, BOT_LEVELS, presencePath } from './hub.js';
 import { generatePuzzle, replay, DIFFICULTIES, DIFF_BY_ID, MODES, hashSeed } from '../shared/engine.js';
 
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+// Web client of the shared gopinath-apps project (public). The website's popup and the Android account picker both issue ID tokens for it.
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '649205795156-up7svm7qan80v0ddbi079205287oj6dc.apps.googleusercontent.com';
 // Public web config of the shared gopinath-apps project (safe to ship; access is enforced by rules).
 const FIREBASE_WEB = process.env.FIREBASE_WEB_CONFIG ? JSON.parse(process.env.FIREBASE_WEB_CONFIG) : {
   apiKey: 'AIzaSyAAfa2HyBS5G2Jduael4xCK-Dx2QNncWms', authDomain: 'gopinath-apps.firebaseapp.com', projectId: 'gopinath-apps',
@@ -106,7 +107,7 @@ async function leaderboard(store, scope, user, { difficulty, country }, cfg) {
   } else {
     rows = (await store.query(users, { orderBy: ['rating', 'desc'], limit: LIMIT * 2 })).map((u) => ({ ...u, value: u.rating }));
   }
-  rows = rows.filter((u) => !u.banned).slice(0, LIMIT);
+  rows = rows.filter((u) => !u.banned && !u.mergedInto).slice(0, LIMIT);
   const on = await onlineSet(store, rows.map((r) => r.id), cfg);
   return rows.map((r) => ({ id: r.id, username: r.username, avatar: r.avatar, rating: r.rating, tier: Pl.tierFor(r.rating), level: r.level,
     country: r.showCountry ? r.country : null, value: r.value, moves: r.moves, online: on.has(r.id) }));
@@ -115,7 +116,7 @@ async function leaderboard(store, scope, user, { difficulty, country }, cfg) {
 async function route(store, req, res, p, m, url, body) {
   const cfg = await loadConfig(store);
   if (p === '/api/config' && m === 'GET') {
-    return json(res, 200, { googleClientId: GOOGLE_CLIENT_ID || null, appleEnabled: false, firebase: store.kind === 'firestore' ? FIREBASE_WEB : null,
+    return json(res, 200, { google: FIREBASE_WEB, appleEnabled: false, firebase: store.kind === 'firestore' ? FIREBASE_WEB : null,
       difficulties: DIFFICULTIES.filter((d) => !cfg.disabledDifficulties.includes(d.id)), modes: MODES,
       bots: Object.fromEntries(Object.entries(BOT_LEVELS).map(([k, v]) => [k, v.name])), graceMs: cfg.graceMs, serverNow: Date.now() });
   }
@@ -126,25 +127,31 @@ async function route(store, req, res, p, m, url, body) {
     return json(res, 200, { token, user: Pl.publicProfile(user), firebaseToken: await firebaseToken(store, user.id) });
   }
   if (p === '/api/auth/google' && m === 'POST') {
-    if (!GOOGLE_CLIENT_ID) return json(res, 400, { error: 'google_not_configured' });
     const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(String(body.credential || ''))).catch(() => null);
     const info = r && r.ok ? await r.json() : null;
     if (!info || info.aud !== GOOGLE_CLIENT_ID || !info.sub || info.email_verified === 'false') return json(res, 401, { error: 'invalid_google_token' });
-    const link = await store.get(`${P}google/${info.sub}`);
-    const current = await authUser(store, req);
-    if (link) {
-      const u = await Pl.byId(store, link.uid);
-      if (!u || u.banned) return json(res, 403, { error: 'banned' });
-      return json(res, 200, { token: await Pl.issueToken(store, u.id), user: Pl.publicProfile(u), firebaseToken: await firebaseToken(store, u.id) });
+    // Only Google's opaque account number is kept: no email, no real name (names show on public leaderboards).
+    const ref = `${P}google/${info.sub}`, current = await authUser(store, req), guest = current?.isGuest && !current.mergedInto && !current.banned ? current : null;
+    const claim = (uid) => store.tx(async (t) => { const l = await t.get(ref); if (l) return l.uid; t.set(ref, { uid }); return uid; });
+    let link = await store.get(ref);
+    if (!link && guest) {
+      const uid = await claim(guest.id);
+      if (uid === guest.id) {
+        await store.set(Pl.U(guest.id), { isGuest: false }, true);
+        const u = await Pl.byId(store, guest.id);
+        return json(res, 200, { user: { ...Pl.publicProfile(u), journey: u.journey || {} }, linked: true });
+      }
+      link = { uid }; // the same Google account was linked on another device a moment ago
     }
-    if (current) {
-      await store.set(`${P}google/${info.sub}`, { uid: current.id });
-      await store.set(Pl.U(current.id), { isGuest: false, email: info.email || null }, true);
-      return json(res, 200, { user: Pl.publicProfile(await Pl.byId(store, current.id)), linked: true });
+    if (!link) {
+      const made = await Pl.createGuest(store, body.username, { isGuest: false });
+      link = { uid: await claim(made.user.id) };
     }
-    const { token, user } = await Pl.createGuest(store, info.given_name || info.name, { isGuest: false, email: info.email || null });
-    await store.set(`${P}google/${info.sub}`, { uid: user.id });
-    return json(res, 200, { token, user: Pl.publicProfile(user), firebaseToken: await firebaseToken(store, user.id) });
+    const u = await Pl.byId(store, link.uid);
+    if (!u || u.banned) return json(res, 403, { error: 'banned' });
+    const merged = guest ? await Pl.mergeGuest(store, guest.id, u.id) : false;
+    const now = merged ? await Pl.byId(store, u.id) : u;
+    return json(res, 200, { token: await Pl.issueToken(store, u.id), user: { ...Pl.publicProfile(now), journey: now.journey || {} }, merged, firebaseToken: await firebaseToken(store, u.id) });
   }
   const rm = p.match(/^\/api\/rooms\/([A-Za-z0-9]{1,12})$/);
   if (rm && m === 'GET') return json(res, 200, await roomLookup(store, rm[1]));
