@@ -56,6 +56,7 @@ function overlay(html, { bottom = false, dismiss = true, onClose } = {}) {
   overlayEl.className = 'overlay' + (bottom ? ' bottom' : '');
   overlayEl.innerHTML = html;
   overlayEl.onclick = (e) => { if (dismiss && e.target === overlayEl) { closeOverlay(); onClose?.(); } };
+  overlayEl._back = () => { if (dismiss) { closeOverlay(); onClose?.(); } else overlayEl.querySelector('[data-x]')?.click(); };
   document.body.append(overlayEl);
   return overlayEl;
 }
@@ -149,6 +150,18 @@ const actions = {
   back: () => (history.length > 1 ? history.back() : go('/play')),
   tab: (v) => go('/' + v),
 };
+
+// Android app: the phone's back button closes a popup, asks before leaving a live match, steps back a screen, or puts the app away.
+const nativeApp = window.Capacitor?.isNativePlatform?.() ? window.Capacitor.Plugins?.App : null;
+nativeApp?.addListener('backButton', () => {
+  const [r] = current();
+  if (S.game?.ended) return actions.forfeit();
+  if (overlayEl) return overlayEl._back();
+  if (S.game) return actions.forfeit();
+  if (!S.user || r === 'play') return nativeApp.minimizeApp();
+  if (['ranks', 'friends', 'profile'].includes(r)) return go('/play', true);
+  actions.back();
+});
 
 // ---------- onboarding ----------
 function onboarding() {

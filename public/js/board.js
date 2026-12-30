@@ -338,6 +338,7 @@ export class BoardView {
 
   // --- drawing ---
   draw() {
+    if (!(this.W > 0)) return; // the board has no size yet (screen still opening)
     const { ctx } = this; const dpr = this.dpr || 1;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, this.w, this.h);
