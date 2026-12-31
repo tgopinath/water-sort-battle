@@ -1,6 +1,6 @@
 // Colour Pour Challenge — app shell, screens and game controllers.
 import { net } from './net.js';
-import { googleToken, googleSupport, googleSignOut, warmGoogle } from './google.js';
+import { autoGoogleToken, googleToken, googleSupport, googleSignOut, warmGoogle } from './google.js';
 import { sound } from './sound.js';
 import { BoardView } from './board.js';
 import { confetti } from './fx.js';
@@ -188,6 +188,7 @@ function onboarding() {
     }
   };
   renderGoogle(document.getElementById('gbtn'));
+  if (S.config?.google) autoGoogleToken().then((token) => { if (token && !S.user) actions.google(null, null, token); });
 }
 function signedIn(token, user, carry = S.user?.local ? 'local' : null) {
   if (S.user && S.user.id !== user.id) { net.disconnect(); S.room = S.tour = S.mm = null; } // events must follow the new player
@@ -211,11 +212,11 @@ function renderGoogle(el) {
   el.innerHTML = `<button class="btn google block" data-a="google">${G_LOGO}<span>Continue with Google</span></button>`;
 }
 let signingIn = false;
-actions.google = async (_, btn) => {
+actions.google = async (_, btn, ready) => {
   if (signingIn && nativeApp) return; // on the web a second tap reopens the popup (Google reports a closed one only after some seconds)
   signingIn = true; btn?.setAttribute('aria-busy', 'true');
   try {
-    const credential = await googleToken(S.config?.google);
+    const credential = ready || await googleToken(S.config?.google);
     if (!credential) return;
     await journey.flush(); // stars earned on this device reach the server before the two are joined
     const from = S.user?.isGuest ? S.user.id : null, username = document.getElementById('nm')?.value || S.user?.username;

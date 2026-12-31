@@ -4,10 +4,18 @@
 const FB = 'https://www.gstatic.com/firebasejs/11.0.2/';
 const native = () => !!window.Capacitor?.isNativePlatform?.();
 const plugin = () => window.Capacitor?.Plugins?.FirebaseAuthentication;
+// Newer Android app: its own sign-in, silent for returning players (android-wrappers/shared/signin).
+const CLIENT_ID = '649205795156-up7svm7qan80v0ddbi079205287oj6dc.apps.googleusercontent.com';
+const shell = () => (native() ? window.Capacitor.Plugins?.BaniantreeSignIn : null);
 let ready = null;
 
+/** Android app, nobody signed in: a token without being asked, or null (first time, Google shows its one-tap sheet once). */
+export async function autoGoogleToken() {
+  try { return (await shell()?.signIn({ clientId: CLIENT_ID, auto: true }))?.idToken || null; } catch { return null; }
+}
+
 /** 'ok', or 'update' for an app version from before sign-in was added. */
-export const googleSupport = () => (native() && !plugin() ? 'update' : 'ok');
+export const googleSupport = () => (native() && !plugin() && !shell() ? 'update' : 'ok');
 
 /** Load the popup code early: browsers block popups that open too long after the tap. */
 export function warmGoogle(cfg) {
@@ -22,6 +30,7 @@ export function warmGoogle(cfg) {
 /** Resolves to an ID token, or null when the player closed the picker. */
 export async function googleToken(cfg) {
   try {
+    if (shell()) return (await shell().signIn({ clientId: CLIENT_ID })).idToken || null;
     if (native()) {
       const r = await plugin().signInWithGoogle({});
       if (!r?.credential?.idToken) throw new Error('no_token');
@@ -39,4 +48,4 @@ export async function googleToken(cfg) {
   }
 }
 /** Forget the chosen account in the app, so the next sign-in asks again. */
-export function googleSignOut() { if (native()) plugin()?.signOut?.({}).catch?.(() => {}); }
+export function googleSignOut() { shell()?.signOut().catch(() => {}); if (native()) plugin()?.signOut?.({}).catch?.(() => {}); }
