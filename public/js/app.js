@@ -4,7 +4,7 @@ import { autoGoogleToken, googleToken, googleSupport, googleSignOut, warmGoogle 
 import { sound } from './sound.js';
 import { BoardView } from './board.js';
 import { confetti } from './fx.js';
-import { t, setLang, LANGS } from './i18n.js';
+import { t, setLang } from './i18n.js';
 import { journey, account } from './journey.js';
 import { getLevel, LEVEL_COUNT, WORLDS, WORLD_SIZE, worldOf, starGoals, starsFor } from '/shared/levels.js';
 import {
@@ -34,7 +34,8 @@ function applySettings() {
   const s = S.settings;
   document.documentElement.dataset.theme = s.theme;
   document.documentElement.classList.toggle('reduced', !!s.reducedMotion);
-  setLang(s.lang);
+  setLang('en'); // on-screen languages come from the shared switcher in /lang
+  if (s.lang && s.lang !== 'en') { if (!localStorage.getItem('bt.lang')) window.BTLang?.set(s.lang); s.lang = 'en'; }
   sound.configure({ sound: s.sound, music: s.music, vibration: s.vibration, sfxVolume: s.sfxVolume, musicVolume: s.musicVolume });
   S.game?.board?.setSettings({ quality: s.quality, reducedMotion: s.reducedMotion, symbols: s.symbols });
   document.querySelector('meta[name=theme-color]').content = s.theme === 'light' ? '#efeaff' : '#120c2b';
@@ -212,6 +213,9 @@ function renderGoogle(el) {
   el.innerHTML = `<button class="btn google block" data-a="google">${G_LOGO}<span>Continue with Google</span></button>`;
 }
 let signingIn = false;
+actions.lang = () => window.BTLang?.open();
+window.addEventListener('bt:lang', () => { if (document.querySelector('[data-a="lang"]')) render(); });
+
 actions.google = async (_, btn, ready) => {
   if (signingIn && nativeApp) return; // on the web a second tap reopens the popup (Google reports a closed one only after some seconds)
   signingIn = true; btn?.setAttribute('aria-busy', 'true');
@@ -1035,7 +1039,7 @@ routes.settings = () => {
       ${sw('vibration', 'Vibration', 'On supported phones')}</div>
     <h2>Display</h2><div class="card">
       <div class="switch"><span>Theme</span><div class="seg"><button data-theme="dark" class="${s.theme === 'dark' ? 'on' : ''}">Dark</button><button data-theme="light" class="${s.theme === 'light' ? 'on' : ''}">Light</button></div></div>
-      <div class="switch"><span>Language</span><select class="input" style="width:auto" data-sel="lang">${Object.entries(LANGS).map(([k, v]) => `<option value="${k}" ${k === s.lang ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+      <div class="switch"><span>Language</span><button class="btn sm" data-a="lang">${esc(window.BTLang?.languages.find((l) => l[0] === window.BTLang.current)?.[1] || 'English')}</button></div>
       <div class="switch"><span>Animation quality</span><select class="input" style="width:auto" data-sel="quality">${['high', 'medium', 'low'].map((q) => `<option ${q === s.quality ? 'selected' : ''}>${q}</option>`).join('')}</select></div>
       ${sw('reducedMotion', 'Reduced animation', 'Faster pours, no particles')}
       ${sw('symbols', 'Colour symbols', 'Shapes on each liquid — helps colour-blind players')}</div>
